@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 370" width="980" height="370" role="img" aria-label="DualInit and BankMode Unified Architecture">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#161b22"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fb950"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b"/>
+    </marker>
+  </defs>
+  <rect width="980" height="370" rx="14" fill="url(#bg)"/>
+  <text x="36" y="42" fill="#f0f6fc" font-family="system-ui, -apple-system, sans-serif" font-size="20" font-weight="700">DualInit + BankMode — One Image, Two Isolated Android Profiles</text>
+  <text x="36" y="64" fill="#8b949e" font-family="system-ui, -apple-system, sans-serif" font-size="12">BankMode App (Control Plane) → FUSE / Direct-Boot Flag → DualInit Early-Boot Wrapper → Clean Bank Mode or Full Root Mode</text>
+
+  <rect x="36" y="96" width="250" height="214" rx="10" fill="#161b22" stroke="#58a6ff" stroke-width="1.5"/>
+  <text x="54" y="124" fill="#58a6ff" font-family="system-ui, sans-serif" font-size="14" font-weight="700">1. BankMode App (app/)</text>
+  <text x="54" y="148" fill="#c9d1d9" font-family="monospace" font-size="11">com.local.bankmode</text>
+  <text x="54" y="170" fill="#8b949e" font-family="system-ui, sans-serif" font-size="11">• Tap "→ Bank" or "→ Work"</text>
+  <text x="54" y="190" fill="#8b949e" font-family="system-ui, sans-serif" font-size="11">• Atomic dual-write flag:</text>
+  <text x="54" y="208" fill="#79c0ff" font-family="monospace" font-size="10">Android/data/.../files/mode</text>
+  <text x="54" y="226" fill="#79c0ff" font-family="monospace" font-size="10">user_de/0/.../files/mode</text>
+  <text x="54" y="250" fill="#8b949e" font-family="system-ui, sans-serif" font-size="11">• Reboot via su / Shizuku / key</text>
+  <text x="54" y="272" fill="#8b949e" font-family="system-ui, sans-serif" font-size="11">• Optional one-shot Auto-Bank</text>
+  <text x="54" y="294" fill="#3fb950" font-family="system-ui, sans-serif" font-size="11">✓ Works even with zero root</text>
+
+  <line x1="286" y1="203" x2="342" y2="203" stroke="#58a6ff" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <rect x="350" y="96" width="260" height="214" rx="10" fill="#161b22" stroke="#a371f7" stroke-width="1.5"/>
+  <text x="368" y="124" fill="#d2a8ff" font-family="system-ui, sans-serif" font-size="14" font-weight="700">2. DualInit (boot-switcher/)</text>
+  <text x="368" y="148" fill="#c9d1d9" font-family="monospace" font-size="11">init_boot ramdisk /init</text>
+  <text x="368" y="170" fill="#8b949e" font-family="system-ui, sans-serif" font-size="11">• Runs at early boot (PID 1)</text>
+  <text x="368" y="190" fill="#8b949e" font-family="system-ui, sans-serif" font-size="11">• Reads mode flag pre-zygote</text>
+  <text x="368" y="210" fill="#8b949e" font-family="system-ui, sans-serif" font-size="11">• Missing / "bank" → Bank Path</text>
+  <text x="368" y="230" fill="#8b949e" font-family="system-ui, sans-serif" font-size="11">• "root" → Magisk Root Path</text>
+  <text x="368" y="256" fill="#8b949e" font-family="system-ui, sans-serif" font-size="11">• Same init_boot image for both</text>
+  <text x="368" y="294" fill="#d2a8ff" font-family="system-ui, sans-serif" font-size="11">✓ No PC / OTG needed to switch</text>
+
+  <line x1="610" y1="154" x2="672" y2="154" stroke="#f59e0b" stroke-width="2" marker-end="url(#arrowAmber)"/>
+  <line x1="610" y1="254" x2="672" y2="254" stroke="#3fb950" stroke-width="2" marker-end="url(#arrowGreen)"/>
+
+  <rect x="680" y="96" width="264" height="100" rx="10" fill="#161b22" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="698" y="122" fill="#f59e0b" font-family="system-ui, sans-serif" font-size="13" font-weight="700">Bank Mode (Clean / Stock)</text>
+  <text x="698" y="144" fill="#c9d1d9" font-family="system-ui, sans-serif" font-size="11">• Zero SELinux live-patch</text>
+  <text x="698" y="162" fill="#c9d1d9" font-family="system-ui, sans-serif" font-size="11">• No su, no Zygisk, /data/adb hidden</text>
+  <text x="698" y="182" fill="#f59e0b" font-family="system-ui, sans-serif" font-size="11">→ Passes strict banking RASP checks</text>
+
+  <rect x="680" y="210" width="264" height="100" rx="10" fill="#161b22" stroke="#3fb950" stroke-width="1.5"/>
+  <text x="698" y="236" fill="#3fb950" font-family="system-ui, sans-serif" font-size="13" font-weight="700">Work Mode (Full Root)</text>
+  <text x="698" y="258" fill="#c9d1d9" font-family="system-ui, sans-serif" font-size="11">• Full Magisk + enabled modules</text>
+  <text x="698" y="276" fill="#c9d1d9" font-family="system-ui, sans-serif" font-size="11">• Loads module sepolicy.rule (v5.11)</text>
+  <text x="698" y="296" fill="#3fb950" font-family="system-ui, sans-serif" font-size="11">→ Daily customization &amp; Xposed</text>
+
+  <text x="36" y="344" fill="#6e7681" font-family="system-ui, sans-serif" font-size="11">Synthetic architecture diagram · boot-switcher/ (GPL-3.0) + app/ (Apache-2.0) · See docs/FLASH_RUNBOOK.md before flashing.</text>
+</svg>

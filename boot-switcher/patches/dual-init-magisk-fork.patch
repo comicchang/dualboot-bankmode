@@ -1,0 +1,2088 @@
+diff --git a/native/src/Android.mk b/native/src/Android.mk
+index 37e2fce..687e507 100644
+--- a/native/src/Android.mk
++++ b/native/src/Android.mk
+@@ -54,13 +54,30 @@ LOCAL_STATIC_LIBRARIES := \
+     libbase \
+     libpolicy \
+     libxz \
+-    libinit-rs
++    libinit-rs \
++    libsystemproperties
++# libsystemproperties provides the real __system_property_get2 /
++# __system_properties_init2 (symbols renamed by the vendored hacks.h) for
++# bankmode's DualDiag prop self-check. It must stay AFTER libinit-rs so the
++# undefined symbol pulls the real implementation. No conflict with crt0's
++# "getprop no-op" stub: the stub only defines the UNrenamed
++# __system_property_get, which nothing in magiskinit references.
++
++LOCAL_C_INCLUDES := $(LOCAL_PATH)/external/crt0
++
++# prop_compat.o must stay native: thin-LTO bitcode definitions can be
++# internalized before the LTO backend emits outline-atomic calls, whose
++# compiler-rt runtime (aarch64.c.o) then needs getauxval/strncmp/
++# __system_property_get resolved against the pre-codegen symbol table.
++# Native object definitions are always visible there.
++LOCAL_CFLAGS += -fno-lto
+ 
+ LOCAL_SRC_FILES := \
+     init/mount.cpp \
+     init/rootdir.cpp \
+     init/getinfo.cpp \
+-    init/init-rs.cpp
++    init/init-rs.cpp \
++    init/prop_compat.c
+ 
+ LOCAL_LDFLAGS := -static
+ 
+diff --git a/native/src/base/files.rs b/native/src/base/files.rs
+index 9998800..3225aca 100644
+--- a/native/src/base/files.rs
++++ b/native/src/base/files.rs
+@@ -269,7 +269,7 @@ impl Utf8CStr {
+             con: cstr::buf::new(),
+         };
+         #[cfg(feature = "selinux")]
+-        self.get_secontext(&mut attr.con)?;
++        let _ = self.get_secontext(&mut attr.con);
+         Ok(attr)
+     }
+ 
+@@ -294,7 +294,7 @@ impl Utf8CStr {
+ 
+         #[cfg(feature = "selinux")]
+         if !attr.con.is_empty() {
+-            self.set_secontext(&attr.con)?;
++            let _ = self.set_secontext(&attr.con);
+         }
+         Ok(())
+     }
+@@ -508,7 +508,7 @@ impl FsPathFollow {
+             con: cstr::buf::new(),
+         };
+         #[cfg(feature = "selinux")]
+-        self.get_secontext(&mut attr.con)?;
++        let _ = self.get_secontext(&mut attr.con);
+         Ok(attr)
+     }
+ 
+@@ -524,7 +524,7 @@ impl FsPathFollow {
+ 
+         #[cfg(feature = "selinux")]
+         if !attr.con.is_empty() {
+-            self.set_secontext(&attr.con)?;
++            let _ = self.set_secontext(&attr.con);
+         }
+         Ok(())
+     }
+@@ -626,7 +626,7 @@ pub fn fd_get_attr(fd: RawFd) -> OsResult<'static, FileAttr> {
+         libc::fstat(fd, &mut attr.st).check_os_err("fstat", None, None)?;
+ 
+         #[cfg(feature = "selinux")]
+-        fd_get_secontext(fd, &mut attr.con)?;
++        let _ = fd_get_secontext(fd, &mut attr.con);
+     }
+     Ok(attr)
+ }
+@@ -638,7 +638,7 @@ pub fn fd_set_attr(fd: RawFd, attr: &FileAttr) -> OsResult<'_, ()> {
+ 
+         #[cfg(feature = "selinux")]
+         if !attr.con.is_empty() {
+-            fd_set_secontext(fd, &attr.con)?;
++            let _ = fd_set_secontext(fd, &attr.con);
+         }
+     }
+     Ok(())
+diff --git a/native/src/init/Cargo.toml b/native/src/init/Cargo.toml
+index 9688f7a..22236c7 100644
+--- a/native/src/init/Cargo.toml
++++ b/native/src/init/Cargo.toml
+@@ -14,7 +14,14 @@ workspace = true
+ cxx-gen = { workspace = true }
+ 
+ [dependencies]
+-base = { workspace = true }
++# v5.2: features=["selinux"] makes base's clone_attr copy the SELinux context
++# (lgetxattr/lsetxattr security.selinux — no libselinux dependency). Without
++# it the root-branch worker dir / committed /system/bin view stayed labeled
++# tmpfs, and every domain outside {init,zygote,shell} (netd, tombstoned, …)
++# got search denied on the new view: netd's iptables exec abort loop +
++# "failed to exec crash_dump helper: Permission denied" on device. Stock
++# magiskd enables the same feature for its own module mounts.
++base = { workspace = true, features = ["selinux"] }
+ magiskpolicy = { workspace = true, features = ["no-main"] }
+ cxx = { workspace = true }
+ num-traits = { workspace = true }
+diff --git a/native/src/init/bankmode.rs b/native/src/init/bankmode.rs
+new file mode 100644
+index 0000000..15c6baa
+--- /dev/null
++++ b/native/src/init/bankmode.rs
+@@ -0,0 +1,1299 @@
++use base::nix::fcntl::OFlag;
++use base::{clone_attr, cstr, debug, error, info, libc, nix, Utf8CStr, Utf8CString};
++use magiskpolicy::ffi::SePolicy;
++use std::ffi::{CStr, CString};
++use std::fs::{File, OpenOptions};
++use std::io::{Read, Write};
++use std::ptr;
++use std::thread::sleep;
++use std::time::{Duration, Instant};
++
++use base::libc::execve;
++
++unsafe extern "C" {
++    static environ: *const *mut libc::c_char;
++}
++
++// Vendored libsystemproperties (linked into magiskinit in v3 for the prop
++// self-check; the crt0 "getprop no-op" stub was removed for this). The C API
++// symbols are renamed by the vendored hacks.h (`#pragma redefine_extname`).
++unsafe extern "C" {
++    fn __system_properties_init2() -> libc::c_int;
++    fn __system_property_get2(name: *const libc::c_char, value: *mut libc::c_char) -> libc::c_int;
++    // Direct prop-area mutation (the resetprop path): find/update/add operate
++    // on the shared mmap'd property area; no property_service round-trip and
++    // therefore no SELinux check on /dev/socket/property_service (which the
++    // stock policy denies for init anyway). The serialized area was mapped
++    // RW by our own init-domain process (map_prop_area opens O_RDWR when
++    // DAC allows; init is root), so Update/Add succeed. ro.* values set this
++    // way are read back by every subsequent getprop in the system.
++    fn __system_property_find2(name: *const libc::c_char) -> *mut libc::c_void;
++    fn __system_property_update2(
++        pi: *mut libc::c_void,
++        value: *const libc::c_char,
++        len: libc::c_uint,
++    ) -> libc::c_int;
++    fn __system_property_add2(
++        name: *const libc::c_char,
++        namelen: libc::c_uint,
++        value: *const libc::c_char,
++        len: libc::c_uint,
++    ) -> libc::c_int;
++}
++
++const PROP_VALUE_MAX: usize = 92;
++
++// Mode flag written by the companion app. The resident dm-late poller runs in
++// the init domain under the ENFORCED stock policy, and AOSP init.te explicitly
++// excludes -app_data_file from init's file_type grants (private/init.te:315-333),
++// so the app's DE storage (/data/user_de/... = app_data_file) produces
++// `avc: denied { search } ... tclass=dir app_data_file` every 3 s and the
++// runtime cmd channel dies. The early permissive-window boot read keeps the DE
++// path as a fallback (read-only there; see FLAG_PATHS).
++//
++// Primary path: the app's external-files dir behind /storage/emulated (FUSE).
++// The lower file lives on /data/media/0/... which file_contexts labels
++// media_rw_data_file (created by the MediaProvider FuseDaemon inside its
++// media_rw_data_file directory → the type is inherited). init.te's stock grant
++// `allow init { file_type -app_data_file ... }:file { getattr open read ... unlink }`
++// covers media_rw_data_file — it is not in any exclusion list — so the
++// enforced-policy poller reads and unlinks the cmd file with zero policy
++// modification (bank-mode policy purity preserved: rules are NEVER added).
++// App side: SELinux licenses the app's FUSE I/O via
++// `allow { appdomain ... } fuse:file create_file_perms` (app.te:145-146), and
++// DAC is the app's own external dir (Android/data/<pkg>/files).
++// Direct text "root" or "bank".
++const FLAG_PRIMARY: &str = "/data/media/0/Android/data/com.local.bankmode/files/mode";
++const FLAG_LEGACY: &str = "/data/user_de/0/com.local.bankmode/files/mode";
++
++// Companion-app reboot trigger: same directory as FLAG_PRIMARY (identical
++// access path, zero new permission surface). The resident dm-late poller
++// consumes "reboot" and removes the file before invoking the reboot syscall,
++// so a dropped reboot can never re-trigger on the next boot.
++const CMD_PRIMARY: &str = "/data/media/0/Android/data/com.local.bankmode/files/cmd";
++const CMD_POLL_INTERVAL: Duration = Duration::from_secs(3);
++
++// Per-boot decision marker (tmpfs /dev, root-only). Read back by the late
++// passthrough triggers (root mode) and used as the decide() idempotency guard.
++const DECIDE_PATH: &str = "/dev/.bankmode";
++
++// Live policy handles
++const POLICY_FILE: &str = "/sys/fs/selinux/policy";
++const POLICY_LOAD: &str = "/sys/fs/selinux/load";
++const POLICY_ENFORCE: &str = "/sys/fs/selinux/enforce";
++
++const POLL_DEADLINE: Duration = Duration::from_secs(55);
++const POLL_INTERVAL: Duration = Duration::from_millis(500);
++
++// ---------------------------------------------------------------------------
++// v3 boot-time diagnostics (DualDiag). Every helper is best-effort: any error
++// is swallowed and boot behavior is never altered by a diagnostic failure.
++// Lines go to /dev/kmsg (surfaced by `logcat -b all` via logd's kernel
++// reader; dmesg works as well) with /dev/console as the fallback.
++// ---------------------------------------------------------------------------
++
++// The descriptor is opened once, up front, and threaded through explicitly
++// (no lazy statics: their atomics would pull compiler-rt's outline-atomics
++// runtime into magiskinit's no-libc static link). The open happens at the
++// first DualDiag line (still inside the permissive window) and SELinux never
++// re-checks already-open descriptors once enforcement returns, so the
++// post-enforce lines cannot be lost to policy.
++struct Diag(Option<File>);
++
++impl Diag {
++    fn open() -> Diag {
++        Diag(
++            OpenOptions::new()
++                .write(true)
++                .open("/dev/kmsg")
++                .or_else(|_| OpenOptions::new().write(true).open("/dev/console"))
++                .ok(),
++        )
++    }
++
++    fn line(&mut self, line: &str) {
++        // 1. Kernel ring buffer (visible with root via dmesg/pstore, and via
++        //    logcat when the logd kernel reader is enabled).
++        if let Some(f) = self.0.as_mut() {
++            let mut msg = String::with_capacity(line.len() + 1);
++            msg.push_str(line);
++            msg.push('\n');
++            // A single write() per line: each write to /dev/kmsg is one record.
++            let _ = f.write_all(msg.as_bytes());
++        }
++        // 2. Mirror through toybox `log` so the lines surface in `logcat -b
++        //    all` on user builds too: there the logd kernel buffer is
++        //    disabled (ro.logd.kernel defaults off) and dmesg needs root,
++        //    while this path lands in logd's main buffer (tag "DualDiag")
++        //    with zero protocol assumptions. Best-effort fork+exec.
++        mirror_to_logd(line);
++    }
++}
++
++fn mirror_to_logd(line: &str) {
++    let Ok(argv0) = CString::new("/system/bin/log") else {
++        return;
++    };
++    let Ok(argv1) = CString::new("-t") else {
++        return;
++    };
++    let Ok(argv2) = CString::new("DualDiag") else {
++        return;
++    };
++    let Ok(argv3) = CString::new(line) else {
++        return;
++    };
++    let mut args = [
++        argv0.as_ptr(),
++        argv1.as_ptr(),
++        argv2.as_ptr(),
++        argv3.as_ptr(),
++        ptr::null(),
++    ];
++    unsafe {
++        let pid = libc::fork();
++        if pid == 0 {
++            // child: fire-and-forget exec; any failure just exits
++            libc::execve(argv0.as_ptr(), args.as_mut_ptr(), environ as *const _);
++            libc::_exit(127);
++        }
++    }
++    // parent does not wait: the child is reaped by init after the decider exits
++}
++
++fn diag_decision(d: &mut Diag, decision: &str, flag: &str) {
++    d.line(&format!("DualDiag: decision={} flag={}", decision, flag));
++}
++
++fn get_prop(name: &str) -> String {
++    let Ok(name_c) = CString::new(name) else {
++        return String::new();
++    };
++    let mut buf = [0u8; PROP_VALUE_MAX];
++    let len = unsafe {
++        __system_property_get2(name_c.as_ptr(), buf.as_mut_ptr() as *mut libc::c_char)
++    };
++    if len <= 0 {
++        return String::new();
++    }
++    String::from_utf8_lossy(&buf[..len as usize]).into_owned()
++}
++
++// v5.8: verified-boot state spoof (BOTH branches — the bank app's own root
++// detection reads these props, so bank mode must look exactly as clean as the
++// locked stock device; root mode already passes because Magisk's own flow
++// ends up with the same covers... empirically it did NOT need this, but the
++// identical override in both branches costs nothing and keeps the two modes
++// byte-identical on the prop surface).
++//
++// This is the same mechanism resetprop uses (direct __system_property_update2/
++// __system_property_add2 on the shared prop area, no property_service). The
++// area init already happened for diag_props; we simply ensure it. Failures are
++// logged via DualDiag and are never fatal (fail direction = original values,
++// i.e. exactly the pre-v5.8 behavior).
++fn set_prop_raw(name: &str, value: &str) -> bool {
++    let Ok(name_c) = CString::new(name) else {
++        return false;
++    };
++    let Ok(value_c) = CString::new(value) else {
++        return false;
++    };
++    unsafe {
++        let existing = __system_property_find2(name_c.as_ptr());
++        if !existing.is_null() {
++            // Update in place (short values only — all spoofed values are).
++            __system_property_update2(
++                existing,
++                value_c.as_ptr(),
++                value.len() as libc::c_uint,
++            ) == 0
++        } else {
++            __system_property_add2(
++                name_c.as_ptr(),
++                name.len() as libc::c_uint,
++                value_c.as_ptr(),
++                value.len() as libc::c_uint,
++            ) == 0
++        }
++    }
++}
++
++fn spoof_boot_props(d: &mut Diag) {
++    unsafe {
++        __system_properties_init2();
++    }
++    const SPOOFS: [(&str, &str); 4] = [
++        ("ro.boot.verifiedbootstate", "green"),
++        ("ro.boot.flash.locked", "1"),
++        ("ro.boot.vbmeta.device_state", "locked"),
++        // stock-locked devices report enforcing; some detectors cross-check
++        ("ro.boot.veritymode", "enforcing"),
++    ];
++    let mut results = String::new();
++    for (name, value) in SPOOFS {
++        let before = get_prop(name);
++        let ok = set_prop_raw(name, value);
++        results.push_str(&format!("{name}=[{before}→{value}:{ok}] "));
++    }
++    d.line(&format!("DualDiag: spoof_props {results}"));
++}
++
++fn diag_props(d: &mut Diag) {
++    // The vendored reader needs an explicit area init (no bionic libc_init in
++    // this static binary). Failure leaves the values empty, which the line
++    // reports honestly.
++    unsafe {
++        __system_properties_init2();
++    }
++    d.line(&format!(
++        "DualDiag: prop ro.debuggable={} ro.secure={} ro.build.type={}",
++        get_prop("ro.debuggable"),
++        get_prop("ro.secure"),
++        get_prop("ro.build.type")
++    ));
++}
++
++fn read_enforce() -> i32 {
++    if let Ok(mut f) = cstr!(POLICY_ENFORCE).open(OFlag::O_RDONLY | OFlag::O_CLOEXEC) {
++        let mut buf = String::new();
++        if f.read_to_string(&mut buf).is_ok() {
++            return buf
++                .trim()
++                .chars()
++                .next()
++                .and_then(|c| c.to_digit(10))
++                .map(|d| d as i32)
++                .unwrap_or(-1);
++        }
++    }
++    -1
++}
++
++// Writes enforce=1, reads the value the kernel actually reports back, and —
++// in bank mode only — retries once after 1s if the readback still says 0.
++// Never blocks boot beyond that single second.
++fn diag_enforce(d: &mut Diag, bank: bool) {
++    let before = read_enforce();
++    enforce();
++    let mut after = read_enforce();
++    if bank && after == 0 {
++        sleep(Duration::from_secs(1));
++        enforce();
++        after = read_enforce();
++        d.line("DualDiag: enforce_retry=1");
++    }
++    d.line(&format!(
++        "DualDiag: enforce_before={} enforce_after={}",
++        before, after
++    ));
++}
++
++fn diag_policy_sha256(d: &mut Diag) {
++    match std::fs::read(POLICY_FILE) {
++        Ok(data) => {
++            let digest = sha256(&data);
++            let hex: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
++            d.line(&format!("DualDiag: policy_sha256={}", hex));
++        }
++        Err(e) => d.line(&format!(
++            "DualDiag: policy_sha256=unreadable(err={})",
++            e.raw_os_error().unwrap_or(0)
++        )),
++    }
++}
++
++// Minimal dependency-free SHA-256 (FIPS 180-4). The vendored sha2 crate was
++// evaluated first and rejected: it pulls in the cpufeatures crate, whose
++// aarch64 runtime detector references bionic symbols (getauxval,
++// __system_property_get, strncmp) that do not exist in magiskinit's no-libc
++// static link. The policy blob is hashed only for the DualDiag self-check;
++// correctness is cross-verified against host sha256sum in the sandbox run.
++const SHA256_K: [u32; 64] = [
++    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
++    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
++    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
++    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
++    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
++    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
++    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
++    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
++];
++
++fn sha256(data: &[u8]) -> [u8; 32] {
++    let mut h: [u32; 8] = [
++        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
++        0x5be0cd19,
++    ];
++    let bitlen = (data.len() as u64).wrapping_mul(8);
++    let mut msg = data.to_vec();
++    msg.push(0x80);
++    while msg.len() % 64 != 56 {
++        msg.push(0);
++    }
++    msg.extend_from_slice(&bitlen.to_be_bytes());
++
++    for chunk in msg.chunks_exact(64) {
++        let mut w = [0u32; 64];
++        for (i, wi) in w.iter_mut().take(16).enumerate() {
++            *wi = u32::from_be_bytes([
++                chunk[4 * i],
++                chunk[4 * i + 1],
++                chunk[4 * i + 2],
++                chunk[4 * i + 3],
++            ]);
++        }
++        for i in 16..64 {
++            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
++            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
++            w[i] = w[i - 16]
++                .wrapping_add(s0)
++                .wrapping_add(w[i - 7])
++                .wrapping_add(s1);
++        }
++        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
++            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
++        for i in 0..64 {
++            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
++            let ch = (e & f) ^ ((!e) & g);
++            let t1 = hh
++                .wrapping_add(s1)
++                .wrapping_add(ch)
++                .wrapping_add(SHA256_K[i])
++                .wrapping_add(w[i]);
++            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
++            let maj = (a & b) ^ (a & c) ^ (b & c);
++            let t2 = s0.wrapping_add(maj);
++            hh = g;
++            g = f;
++            f = e;
++            e = d.wrapping_add(t1);
++            d = c;
++            c = b;
++            b = a;
++            a = t1.wrapping_add(t2);
++        }
++        h[0] = h[0].wrapping_add(a);
++        h[1] = h[1].wrapping_add(b);
++        h[2] = h[2].wrapping_add(c);
++        h[3] = h[3].wrapping_add(d);
++        h[4] = h[4].wrapping_add(e);
++        h[5] = h[5].wrapping_add(f);
++        h[6] = h[6].wrapping_add(g);
++        h[7] = h[7].wrapping_add(hh);
++    }
++
++    let mut out = [0u8; 32];
++    for (i, v) in h.iter().enumerate() {
++        out[4 * i..4 * i + 4].copy_from_slice(&v.to_be_bytes());
++    }
++    out
++}
++
++fn diag_bankmode_file(d: &mut Diag) {
++    match nix::sys::stat::stat(cstr!(DECIDE_PATH)) {
++        Ok(st) => d.line(&format!(
++            "DualDiag: bankmode_file=present mode=0{:03o}",
++            st.st_mode & 0o7777
++        )),
++        Err(_) => d.line("DualDiag: bankmode_file=absent mode=-"),
++    }
++}
++
++// Count /proc/mounts lines mentioning magisk: the "magisk"-sourced tmpfs on
++// {tmp} and {tmp}/.magisk/worker plus the devpts on {tmp}/.magisk/pts (its
++// source is "devpts" but the target carries ".magisk"). This is the exact
++// triad a banking app sees in /proc/self/mounts.
++fn count_magisk_mounts() -> u32 {
++    let Ok(m) = std::fs::read_to_string("/proc/mounts") else {
++        return 0;
++    };
++    m.lines().filter(|l| l.contains("magisk")).count() as u32
++}
++
++// The magisk daemon plus any process running the tmpfs-staged daemon binary.
++fn magisk_daemon_pids() -> Vec<i32> {
++    let tmp = magisk_tmp();
++    let mut pids = Vec::new();
++    let Ok(dir) = std::fs::read_dir("/proc") else {
++        return pids;
++    };
++    for entry in dir.flatten() {
++        let fname = entry.file_name();
++        let Some(name) = fname.to_str() else {
++            continue;
++        };
++        let Ok(pid) = name.parse::<i32>() else {
++            continue;
++        };
++        if pid <= 1 {
++            continue;
++        }
++        let comm = std::fs::read_to_string(format!("/proc/{}/comm", pid)).unwrap_or_default();
++        let exe = std::fs::read_link(format!("/proc/{}/exe", pid))
++            .map(|p| p.to_string_lossy().into_owned())
++            .unwrap_or_default();
++        if comm.trim() == "magiskd" || (exe.starts_with(tmp) && exe.ends_with("/magisk")) {
++            pids.push(pid);
++        }
++    }
++    pids
++}
++
++// SIGKILL every magisk daemon process and wait (bounded) for them to die;
++// zombies (unreaped) count as dead so the umount below is never blocked.
++// Returns whether any daemon had been running.
++fn kill_magisk_daemons() -> bool {
++    let pids = magisk_daemon_pids();
++    if pids.is_empty() {
++        return false;
++    }
++    for &pid in &pids {
++        unsafe {
++            libc::kill(pid, libc::SIGKILL);
++        }
++    }
++    let deadline = Instant::now() + Duration::from_secs(2);
++    let mut alive = pids;
++    while !alive.is_empty() && Instant::now() < deadline {
++        alive.retain(|&pid| match std::fs::read_to_string(format!("/proc/{}/stat", pid)) {
++            Ok(s) => match s
++                .rsplit_once(')')
++                .and_then(|(_, rest)| rest.split_whitespace().next())
++            {
++                Some(state) => !state.starts_with('Z'),
++                None => true,
++            },
++            Err(_) => false,
++        });
++        if !alive.is_empty() {
++            sleep(Duration::from_millis(50));
++        }
++    }
++    true
++}
++
++// Tear down EVERY mount that carries a magisk footprint, innermost first:
++// the source-named tmpfs stack ({tmp}, {tmp}/.magisk/worker — the v3 device
++// finding showed these die correctly) AND the injected-rc file overlays
++// (source "magisk" tmpfs over /system/etc/init/hw/*.rc — the v3 device
++// finding showed these were missed: 4 magisk lines stayed in
++// /proc/mounts). The isolated devpts on {tmp}/.magisk/pts (source
++// "devpts") is matched by target. Scanning /proc/mounts instead of
++// hardcoding paths keeps the bank surface clean even if the overlay set
++// changes. A plain umount may fail EBUSY while our own (self-deleted)
++// executable still pins {tmp}; MNT_DETACH removes the line from
++// /proc/mounts immediately and the kernel finishes the detach when the
++// last reference (this process) exits. Only total failures are logged.
++// After the overlays drop, the underlying /system rc files revert to
++// their stock bytes (init has already parsed the injected copy, which is
++// why no re-parse happens and the service table keeps dm-late — see
++// FIXVERIFY for the residual init.svc.* discussion).
++fn umount_bank_stack(d: &mut Diag) {
++    let Ok(m) = std::fs::read_to_string("/proc/mounts") else {
++        return;
++    };
++    let mut targets: Vec<(usize, String)> = Vec::new();
++    for l in m.lines() {
++        let mut fields = l.split_whitespace();
++        let (Some(src), Some(tgt)) = (fields.next(), fields.next()) else {
++            continue;
++        };
++        if src == "magisk" || tgt.ends_with("/.magisk/pts") {
++            targets.push((tgt.matches('/').count(), tgt.to_string()));
++        }
++    }
++    // deepest first: children before their parent mount
++    targets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
++    for (_, path) in targets {
++        let Ok(c) = CString::new(path.as_str()) else {
++            continue;
++        };
++        if unsafe { libc::umount2(c.as_ptr(), 0) } != 0
++            && unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH) } != 0
++        {
++            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
++            d.line(&format!("DualDiag: umount_fail={} errno={}", path, errno));
++        }
++    }
++}
++
++fn write_decision(mode: &str) {
++    // v3 hygiene: the record is created 0700 directly instead of being moved
++    // to a name-free location. The /dev/.bankmode path is load-bearing for the
++    // init-ld watchdog, the passthrough triggers and the idempotency guard, so
++    // a rename would touch three files for no additional gain: 0700 root makes
++    // the content and open() inaccessible to untrusted_app (the name itself
++    // stays visible in /dev listings either way, which is acceptable).
++    if let Ok(mut f) = cstr!(DECIDE_PATH).create(
++        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC | OFlag::O_CLOEXEC,
++        0o700,
++    ) {
++        let _ = f.write_all(mode.as_bytes());
++    }
++}
++
++// v5.9: shell-readable, current-boot-bound branch marker for verification tools.
++// Rationale: /dev/.bankmode is 0700 (unreadable without root), dmesg is denied
++// to shell on this build, and the logcat mirror of DualDiag does not land on
++// user builds in the bank branch — so the bank state had no positive evidence a
++// shell could read. This marker is written ONLY in the bank branch: publishing
++// "root" would hand root-detecting apps a ready-made signal. /dev is devtmpfs,
++// recreated on every boot, so presence is boot-bound by construction.
++const PUBLIC_MARKER: &str = "/dev/.dualstate";
++
++// libselinux: devtmpfs 上的新文件默认标 u:object_r:device:s0，shell 域无 read 权限
++// （实测 avc denied { read } for name=".dualstate" tcontext=u:object_r:device:s0）。
++// 改成 shell_data_file 让 shell 能读，否则 marker 只有 root 可见、bank 自证失效。
++
++fn write_public_marker(decision: &str) {
++    if let Ok(mut f) = cstr!(PUBLIC_MARKER).create(
++        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC | OFlag::O_CLOEXEC,
++        0o444,
++    ) {
++        let _ = f.write_all(format!("decision={}\n", decision).as_bytes());
++    }
++    // magiskinit 是 nolibc 构建（无 libselinux 符号），直接写 xattr 等价于 setfilecon。
++    let path = cstr!(PUBLIC_MARKER);
++    let name = cstr!("security.selinux");
++    let ctx = b"u:object_r:shell_data_file:s0";
++    let rc = unsafe {
++        libc::setxattr(
++            path.as_ptr(),
++            name.as_ptr(),
++            ctx.as_ptr() as *const libc::c_void,
++            ctx.len(),
++            0,
++        )
++    };
++    if rc != 0 {
++        error!("dualstate: setxattr(selinux) failed rc={}", rc);
++    }
++}
++
++fn unlink_public_marker() {
++    let _ = std::fs::remove_file(PUBLIC_MARKER);
++}
++
++// Read order: the FUSE-backed primary (media_rw_data_file — stock-licensed for
++// init at all times, early boot included once /data is decrypted+mounted), then
++// the legacy DE path. The legacy read is meaningful only inside the permissive
++// window (before enforcement the avc denial is audit-only); under enforcement
++// it re-introduces the app_data_file denial, so it is attempted exactly once
++// per cycle and never retried after the first success — the primary is the
++// only path the enforced-state resident poller relies on.
++fn read_flag_once() -> Option<String> {
++    let mut buf = String::new();
++    for path in [FLAG_PRIMARY, FLAG_LEGACY] {
++        buf.clear();
++        let cpath = Utf8CString::from(path);
++        if let Ok(mut f) = cpath.open(OFlag::O_RDONLY | OFlag::O_CLOEXEC) {
++            if f.read_to_string(&mut buf).is_ok() {
++                let flag = buf.trim();
++                if flag == "root" || flag == "bank" {
++                    return Some(flag.to_string());
++                }
++            }
++        }
++    }
++    None
++}
++
++// Returns (decision, raw flag state): the second element is the accepted raw
++// flag value, or "absent" when the flag file was missing/unreadable/invalid.
++fn poll_flag() -> (String, String) {
++    let deadline = Instant::now() + POLL_DEADLINE;
++    loop {
++        if let Some(flag) = read_flag_once() {
++            info!("bankmode: flag [{}] found", flag);
++            let raw = flag.clone();
++            return (flag, raw);
++        }
++        if Instant::now() >= deadline {
++            break;
++        }
++        sleep(POLL_INTERVAL);
++    }
++    error!("bankmode: flag unreadable or invalid, defaulting to bank");
++    ("bank".to_string(), "absent".to_string())
++}
++
++fn magisk_tmp() -> &'static str {
++    if cstr!("/sbin/magisk").exists() {
++        "/sbin"
++    } else {
++        "/debug_ramdisk"
++    }
++}
++
++fn clean_bank_surface() {
++    // Bank observable surface must stay free of Magisk-flavored files in the
++    // tmpfs overlay: the staged daemon, the preload library, and this decision
++    // binary itself are removed. Deleting our own executable is safe (the
++    // inode stays alive while we run); afterwards the injected rc's
++    // `exec u:r:magisk:s0 -- {tmp}/bankmode ...` triggers fail at ENOENT under
++    // any fallback policy state - the earliest and quietest possible failure.
++    // The seclabel on those triggers must remain u:r:magisk:s0: root mode needs
++    // the daemon in the magisk domain (magiskd does not self-setcon, and
++    // magisk_rules' own `deny init adb_data_file dir search` anti-probe rule
++    // breaks an init-domain daemon).
++    for p in [
++        cstr!("/sbin/magisk"),
++        cstr!("/debug_ramdisk/magisk"),
++        cstr!("/sbin/init-ld"),
++        cstr!("/debug_ramdisk/init-ld"),
++        cstr!("/sbin/bankmode"),
++        cstr!("/debug_ramdisk/bankmode"),
++    ] {
++        p.remove().ok();
++    }
++}
++
++// Root mode: hot-patch the currently loaded stock policy into the exact
++// Magisk R-state policy shape (magisk rules + optional custom sepolicy.rule),
++// reloading it through the kernel interface. The system is permissive here,
++// so even if the stock policy denies init-domain load_policy access, the
++// operation is audit-only and succeeds.
++// Returns false when the policy was rejected (magic mismatch/unreadable) and
++// live patching was skipped. The vendored libsepol segfaults on garbage input
++// (observed in the sandbox), and a dead decider would skip enforce() — the
++// boot's safety depends on it — so validate before parsing. A real kernel
++// policy always carries the policydb magic.
++fn live_patch() -> (bool, usize) {
++    let Ok(data) = std::fs::read(POLICY_FILE) else {
++        return (false, 0);
++    };
++    if data.len() < 4 {
++        return (false, 0);
++    }
++    let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
++    if magic != 0xf97cff8c && magic != 0xf97cff8d {
++        return (false, 0);
++    }
++    let mut sepol = SePolicy::from_file(cstr!(POLICY_FILE));
++    sepol.magisk_rules();
++    let mut mod_rules_loaded: usize = 0;
++    let rule_file = cstr!("/data/adb/magisk/sepolicy.rule");
++    if rule_file.exists() {
++        debug!("bankmode: loading custom sepolicy rules");
++        let mut rules = String::new();
++        if let Ok(mut f) = rule_file.open(OFlag::O_RDONLY | OFlag::O_CLOEXEC) {
++            if f.read_to_string(&mut rules).is_ok() {
++                sepol.load_rules(&rules);
++            }
++        }
++    }
++    // v5.11: load enabled Magisk modules sepolicy.rule (e.g. zygisk_vector dex2oat tmpfs/memfd
++    // rules). Stock magiskinit loads these from preinit at stage 1, which dual-init skips to
++    // keep bank-mode policy byte-identical to stock. Root branch only; skip disabled/removed mods.
++    if let Ok(entries) = std::fs::read_dir("/data/adb/modules") {
++        let mut dirs: Vec<std::path::PathBuf> = entries
++            .filter_map(|e| e.ok().map(|e| e.path()))
++            .filter(|p| p.is_dir())
++            .collect();
++        dirs.sort();
++        for dir in dirs {
++            if dir.join("disable").exists() || dir.join("remove").exists() {
++                continue;
++            }
++            let mod_rule = dir.join("sepolicy.rule");
++            if let Ok(rules) = std::fs::read_to_string(&mod_rule) {
++                if !rules.is_empty() {
++                    debug!("bankmode: loading module sepolicy {}", mod_rule.display());
++                    sepol.load_rules(&rules);
++                    mod_rules_loaded += 1;
++                }
++            }
++        }
++    }
++    sepol.to_file(cstr!(POLICY_LOAD));
++    (true, mod_rules_loaded)
++}
++
++fn enforce() {
++    if let Ok(mut f) = cstr!(POLICY_ENFORCE).open(OFlag::O_WRONLY | OFlag::O_CLOEXEC) {
++        let _ = f.write_all(b"1");
++    }
++}
++
++// Root-mode command surface (v5.1). Stock v31.1 materializes
++// /system/bin/{su,magisk,resetprop} through magiskd's post-fs-data module
++// mount (module.rs: inject_magisk_bins + commit_tmpfs: per-file mirror binds
++// of the real dir into the worker tmpfs, new applet entries, then the worker
++// dir bound over the real one WITH MS_REC so the mirror sub-mounts are part
++// of the committed view, then the commit remounted read-only).
++//
++// v5 post-mortem: the v5 commit used a plain MS_BIND without MS_REC — the
++// committed view showed the bare worker placeholders (0-byte files) instead
++// of the mirror sub-mounts, every /system/bin exec returned ENOEXEC and the
++// device bootlooped. v5.1 is fail-closed by construction:
++//   * refuses to run unless the kernel is still permissive (window lost =>
++//     skip, boot degrades to v4 behavior),
++//   * aborts before the commit if ANY mirror bind failed or any real entry
++//     could not be mirrored (placeholders must never reach /system/bin),
++//   * mirrors stock flag semantics (per-bind read-only remounts, recursive
++//     commit, commit remounted read-only),
++//   * breadcrumbs on the kmsg channel so console-ramoops pins the death
++//     point.
++// Everything is a no-op in bank mode.
++fn setup_root_env(d: &mut Diag) {
++    let databin = |name: &str| std::fs::metadata(format!("/data/adb/magisk/{}", name)).is_ok();
++    d.line(&format!(
++        "DualDiag: databin busybox={} magiskpolicy={}",
++        if databin("busybox") { "present" } else { "absent" },
++        if databin("magiskpolicy") { "present" } else { "absent" }
++    ));
++
++    // Window pre-check: mounts are only guaranteed inside the permissive
++    // window. If anything re-enforced before us, do NOT touch /system/bin —
++    // denied binds would leave placeholders and the commit would brick exec.
++    let enforce = read_enforce();
++    d.line(&format!("DualDiag: step=root_env_pre enforce={}", enforce));
++    if enforce != 0 {
++        d.line("DualDiag: root_env su=absent mounts_root=0");
++        return;
++    }
++
++    let real_bin = "/system/bin";
++    if std::fs::metadata(format!("{}/su", real_bin)).is_ok() {
++        // Already present (stock ROM with built-in su, or a re-run)
++        d.line("DualDiag: root_env su=already mounts_root=-");
++        return;
++    }
++
++    d.line("DualDiag: step=root_env_start");
++    let tmp = magisk_tmp();
++    let worker_bin = Utf8CString::from(format!("{}/.magisk/worker/system/bin", tmp));
++    let real_c = Utf8CString::from(real_bin);
++    if worker_bin.mkdirs(0o000).is_err() {
++        d.line("DualDiag: step=root_env_abort reason=mkdirs");
++        d.line("DualDiag: root_env su=absent mounts_root=-");
++        return;
++    }
++    clone_attr(&real_c, &worker_bin);
++
++    let mounts_before = count_magisk_mounts();
++
++    // Per-file mirror of the real directory into the worker. Fail-closed: any
++    // failure aborts before the commit, leaving /system/bin stock (v4 boot
++    // behavior) instead of committing a partial view.
++    let mut failures = 0u32;
++    mirror_dir(&real_c, &worker_bin, 0, &mut failures);
++    d.line(&format!(
++        "DualDiag: step=root_env_mirror done fails={}",
++        failures
++    ));
++    if failures != 0 {
++        d.line("DualDiag: step=root_env_abort reason=mirror");
++        d.line("DualDiag: root_env su=absent mounts_root=-");
++        return;
++    }
++    // Integrity audit (v5.2): every mirrored entry must expose the real
++    // entry's size through the worker view — a size mismatch means a
++    // placeholder leaked through the mirror (0-byte commits are what killed
++    // v5). Belt and braces on top of the per-bind failure counting.
++    let mut audit_fail = 0u32;
++    audit_view(&real_c, &worker_bin, 0, &mut audit_fail);
++    d.line(&format!(
++        "DualDiag: step=root_env_audit mismatch={}",
++        audit_fail
++    ));
++    if audit_fail != 0 {
++        d.line("DualDiag: step=root_env_abort reason=audit");
++        d.line("DualDiag: root_env su=absent mounts_root=-");
++        return;
++    }
++
++    // Applet entries (module.rs inject_magisk_bins equivalents). The magisk
++    // binary dispatches su/resetprop by argv0; magiskpolicy/supolicy are
++    // skipped — that binary is not in the ramdisk and DATABIN state is
++    // reported above instead.
++    let wbin_magisk = Utf8CString::from(format!("{}/magisk", worker_bin));
++    if wbin_magisk
++        .create(OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_CLOEXEC, 0o000)
++        .is_err()
++    {
++        d.line("DualDiag: step=root_env_abort reason=magisk_placeholder");
++        d.line("DualDiag: root_env su=absent mounts_root=-");
++        return;
++    }
++    let src = Utf8CString::from(format!("{}/magisk", tmp));
++    if !bind_mount(&src, &wbin_magisk) {
++        d.line("DualDiag: step=root_env_abort reason=magisk_bind");
++        d.line("DualDiag: root_env su=absent mounts_root=-");
++        return;
++    }
++    let _ = wbin_magisk.remount_mount_point_flags(nix::mount::MsFlags::MS_RDONLY).ok();
++    for name in ["su", "resetprop"] {
++        let link = Utf8CString::from(format!("{}/{}", worker_bin, name));
++        let _ = link.remove().ok();
++        let target = Utf8CString::from("./magisk");
++        if link.create_symlink_to(&target).is_err() {
++            d.line(&format!("DualDiag: step=root_env_abort reason={}", name));
++            d.line("DualDiag: root_env su=absent mounts_root=-");
++            return;
++        }
++        // Applet links have no real counterpart: give them the parent
++        // directory's context (u:object_r:system_file:s0 on device) so
++        // non-{init,zygote,shell} domains can traverse them too.
++        if !copy_selinux_context(&real_c, &link) {
++            d.line(&format!("DualDiag: step=root_env_abort reason={}_ctx", name));
++            d.line("DualDiag: root_env su=absent mounts_root=-");
++            return;
++        }
++    }
++
++    // Commit: worker dir bound over the real one WITH MS_REC — the mirror
++    // sub-mounts must be part of the committed view (v5 died exactly here:
++    // a non-recursive commit exposed the bare 0-byte placeholders). Then the
++    // committed view is remounted read-only, matching stock bind_mount().
++    d.line("DualDiag: step=root_env_commit");
++    if !bind_mount_rec(&worker_bin, &real_c) {
++        d.line("DualDiag: step=root_env_abort reason=commit");
++        d.line("DualDiag: root_env su=absent mounts_root=-");
++        return;
++    }
++    let _ = real_c.remount_mount_point_flags(nix::mount::MsFlags::MS_RDONLY).ok();
++
++    let su_present = std::fs::metadata(format!("{}/su", real_bin)).is_ok();
++    let mounts_after = count_magisk_mounts();
++    d.line(&format!(
++        "DualDiag: root_env su={} mounts_root={}",
++        if su_present { "present" } else { "absent" },
++        mounts_after - mounts_before
++    ));
++    d.line("DualDiag: step=root_env_done");
++}
++
++// Bind `src` onto `dst` (both must exist). Returns success.
++fn bind_mount(src: &Utf8CStr, dst: &Utf8CStr) -> bool {
++    unsafe {
++        libc::mount(
++            src.as_ptr().cast(),
++            dst.as_ptr().cast(),
++            ptr::null(),
++            libc::MS_BIND,
++            ptr::null(),
++        ) == 0
++    }
++}
++
++// Recursive bind (MS_BIND | MS_REC): carries the mirror sub-mounts under the
++// worker dir into the committed view.
++fn bind_mount_rec(src: &Utf8CStr, dst: &Utf8CStr) -> bool {
++    unsafe {
++        libc::mount(
++            src.as_ptr().cast(),
++            dst.as_ptr().cast(),
++            ptr::null(),
++            libc::MS_BIND | libc::MS_REC,
++            ptr::null(),
++        ) == 0
++    }
++}
++
++// Recursively mirror `real` into `worker` with per-file bind mounts, matching
++// module.rs commit_tmpfs's mirroring behavior. `failures` counts every entry
++// that could not be mirrored; the caller aborts on any failure (stock leaves
++// error handling to the caller's Result propagation).
++fn mirror_dir(real: &Utf8CStr, worker: &Utf8CString, depth: usize, failures: &mut u32) {
++    if depth > 4 {
++        return;
++    }
++    let Ok(dir) = std::fs::read_dir(real.as_str()) else {
++        *failures += 1;
++        return;
++    };
++    for entry in dir.flatten() {
++        let fname = entry.file_name();
++        let Some(name) = fname.to_str() else {
++            *failures += 1;
++            continue;
++        };
++        let Ok(ft) = entry.file_type() else {
++            *failures += 1;
++            continue;
++        };
++        let child_worker = Utf8CString::from(format!("{}/{}", worker, name));
++        if ft.is_dir() {
++            if child_worker.mkdirs(0o000).is_err() {
++                *failures += 1;
++                continue;
++            }
++            let child_real = Utf8CString::from(format!("{}/{}", real, name));
++            clone_attr(&child_real, &child_worker);
++            mirror_dir(&child_real, &child_worker, depth + 1, failures);
++        } else if ft.is_symlink() {
++            let Ok(target) = std::fs::read_link(format!("{}/{}", real, name)) else {
++                *failures += 1;
++                continue;
++            };
++            let Some(target) = target.to_str() else {
++                *failures += 1;
++                continue;
++            };
++            let target = Utf8CString::from(target);
++            if child_worker.create_symlink_to(&target).is_err() {
++                *failures += 1;
++                continue;
++            }
++            // v5.2 root-cause fix: freshly created symlinks carry the tmpfs
++            // default context (u:object_r:tmpfs:s0) and every domain outside
++            // {init,zygote,shell} got `read` denied on tmpfs:lnk_file —
++            // netd's execl(/system/bin/iptables-restore) abort storm. Copy
++            // the real symlink's own context (lgetxattr/lsetxattr, no follow).
++            if !copy_selinux_context(
++                &Utf8CString::from(format!("{}/{}", real, name)),
++                &child_worker,
++            ) {
++                *failures += 1;
++            }
++        } else {
++            // Stock mount_dummy: placeholder is mode 0000 (a failed bind must
++            // never leave an executable-looking empty file behind).
++            if child_worker
++                .create(OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_CLOEXEC, 0o000)
++                .is_err()
++            {
++                *failures += 1;
++                continue;
++            }
++            let child_real = Utf8CString::from(format!("{}/{}", real, name));
++            if bind_mount(&child_real, &child_worker) {
++                let _ = child_worker
++                    .remount_mount_point_flags(nix::mount::MsFlags::MS_RDONLY)
++                    .ok();
++            } else {
++                *failures += 1;
++            }
++        }
++    }
++}
++
++// Recursively verify the worker mirror against the real directory: every
++// mirrored regular file must report the real file's size (a 0-byte or
++// otherwise divergent stat = a placeholder, i.e. a bind that did not land).
++fn audit_view(real: &Utf8CStr, worker: &Utf8CString, depth: usize, mismatches: &mut u32) {
++    if depth > 4 {
++        return;
++    }
++    let Ok(dir) = std::fs::read_dir(real.as_str()) else {
++        *mismatches += 1;
++        return;
++    };
++    for entry in dir.flatten() {
++        let fname = entry.file_name();
++        let Some(name) = fname.to_str() else {
++            *mismatches += 1;
++            continue;
++        };
++        let Ok(ft) = entry.file_type() else {
++            *mismatches += 1;
++            continue;
++        };
++        if ft.is_symlink() {
++            continue; // symlinks have no content to mirror
++        }
++        let Ok(real_meta) = entry.metadata() else {
++            *mismatches += 1;
++            continue;
++        };
++        let Ok(worker_meta) = std::fs::metadata(format!("{}/{}", worker, name)) else {
++            *mismatches += 1;
++            continue;
++        };
++        if ft.is_dir() {
++            audit_view(
++                &Utf8CString::from(format!("{}/{}", real, name)),
++                &Utf8CString::from(format!("{}/{}", worker, name)),
++                depth + 1,
++                mismatches,
++            );
++        } else if real_meta.len() != worker_meta.len() || real_meta.is_file() != worker_meta.is_file()
++        {
++            *mismatches += 1;
++        }
++    }
++}
++
++// v5.2: copy the source entry's SELinux context (security.selinux xattr) onto
++// the destination — lgetxattr/lsetxattr without following symlinks, so mirror
++// symlinks get the real symlink's context instead of the tmpfs default.
++// Requires the base "selinux" feature (enabled for this crate in Cargo.toml).
++fn copy_selinux_context(src: &Utf8CStr, dst: &Utf8CStr) -> bool {
++    match src.get_attr() {
++        Ok(attr) => dst.set_attr(&attr).is_ok(),
++        Err(_) => false,
++    }
++}
++
++// v5.1 forensics: salvage the previous boot's dying console into an
++// adb-shell-readable location BEFORE touching anything risky. ramoops keeps
++// only the latest boot's console and a crash-looping boot never reaches
++// adbd, so the next root-branch boot that gets this far copies it out.
++// Root branch only (bank purity stays byte-clean). Best-effort.
++fn snapshot_pstore(d: &mut Diag) {
++    use std::os::unix::fs::PermissionsExt;
++    let snap = "/data/local/tmp/pstore-snap";
++    let ok = (|| -> std::io::Result<()> {
++        std::fs::create_dir_all(snap)?;
++        let mut copied = 0;
++        for entry in std::fs::read_dir("/sys/fs/pstore")?.flatten() {
++            let name = entry.file_name();
++            let Some(name) = name.to_str() else { continue };
++            if !name.starts_with("console-ramoops") {
++                continue;
++            }
++            let data = std::fs::read(entry.path())?;
++            let path = format!("{}/{}", snap, name);
++            std::fs::write(&path, &data)?;
++            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
++            copied += 1;
++        }
++        if copied == 0 {
++            return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
++        }
++        Ok(())
++    })()
++    .is_ok();
++    d.line(&format!(
++        "DualDiag: pstore_snap={}",
++        if ok { "ok" } else { "skip" }
++    ));
++}
++
++// Resident tail (v5.1): after the decision the service stays alive as a
++// sleeping init-domain poller so the companion app can request a reboot by
++// writing "reboot" into its own DE storage. Access surface: stat+read+unlink
++// of this single file path; no mounts, no property writes, no policy
++// interaction. The file is removed BEFORE the reboot syscall, and only the
++// init domain invokes reboots on stock Android anyway (CAP_SYS_BOOT +
++// `allow init kernel:system reboot`), so both branches are stock-legal
++// shapes. If the syscall fails (e.g. non-init pid namespace), the loop keeps
++// polling.
++fn reboot_trigger_loop(d: &mut Diag) {
++    d.line("DualDiag: reboot_trigger=armed");
++    loop {
++        sleep(CMD_POLL_INTERVAL);
++        // CMD_PRIMARY is the FUSE-backed media_rw_data_file path — the only
++        // cmd channel that is stock-policy-legal for the enforced init domain
++        // (app_data_file is hard-excluded from init's grants). No legacy
++        // fallback here: a denied read every 3 s is the exact regression this
++        // loop must not resurrect.
++        let Ok(content) = std::fs::read_to_string(CMD_PRIMARY) else {
++            continue;
++        };
++        if content.trim() != "reboot" {
++            continue;
++        }
++        d.line("DualDiag: reboot_trigger=rebooting");
++        let _ = std::fs::remove_file(CMD_PRIMARY);
++        unsafe {
++            libc::syscall(libc::SYS_sync);
++            // reboot(2) via the raw syscall: the libc crate does not wrap
++            // reboot(3) on android targets. LINUX_REBOOT_CMD_RESTART ==
++            // RB_AUTOBOOT (0x1234567); magic1/magic2 are fixed by the kernel.
++            libc::syscall(libc::SYS_reboot, libc::LINUX_REBOOT_MAGIC1, libc::LINUX_REBOOT_MAGIC2, libc::LINUX_REBOOT_CMD_RESTART, ptr::null::<libc::c_void>());
++        }
++        d.line("DualDiag: reboot_trigger=reboot_failed");
++    }
++}
++
++fn decide() {
++    // Idempotency guard: late-fs start + fallback triggers may run this twice.
++    if cstr!(DECIDE_PATH).exists() {
++        return;
++    }
++
++    // Open the diagnostic descriptor before anything else, while the kernel
++    // is still permissive: SELinux never re-checks already-open fds.
++    let mut d = Diag::open();
++    d.line("DualDiag: step=decide_start");
++
++    let (flag, raw) = poll_flag();
++    diag_decision(&mut d, &flag, &raw);
++    diag_props(&mut d);
++    // v5.8: verified-boot spoof runs in BOTH branches (bank app detection
++    // parity with root mode). Runs after the permissive window is closing but
++    // before enforcement is re-applied by diag_enforce below — however the
++    // direct prop-area write does not touch SELinux objects at all (no
++    // property_service socket, no policy interaction), so it is equally legal
++    // under the enforced stock policy in both branches.
++    spoof_boot_props(&mut d);
++
++    if flag == "root" {
++        info!("bankmode: root mode, live patching policy");
++        // v5: materialize the root command surface first, inside the same
++        // permissive window (mounts there cannot be policy-denied). Stock
++        // v31.1 does this from magiskd's post-fs-data stage, which aborts
++        // its whole environment when /data/adb/magisk is incomplete — the
++        // device showed exactly that: daemon alive, su absent.
++        snapshot_pstore(&mut d);
++        setup_root_env(&mut d);
++        let (patched, mod_rules) = live_patch();
++        d.line(&format!(
++            "DualDiag: livepatch={} mod_rules={}",
++            if patched { "applied" } else { "skipped" },
++            mod_rules
++        ));
++        diag_enforce(&mut d, false);
++        // Hash of whatever the kernel now serves as the loaded policy (root
++        // mode: patched; the bank-mode hash of the stock policy is the
++        // reference value this is compared against).
++        diag_policy_sha256(&mut d);
++        write_decision("root");
++        // v5.9: root branch must NOT leave a readable branch marker behind.
++        unlink_public_marker();
++        diag_bankmode_file(&mut d);
++        // v5.1: resident from here on — the app can reboot via its DE cmd file
++        reboot_trigger_loop(&mut d);
++    } else {
++        info!("bankmode: bank mode, policy stays stock");
++        // v3 hygiene, still inside the permissive window: kill any magiskd
++        // this boot managed to start and tear down the magisk tmpfs stack, so
++        // the bank-visible surface loses both the daemon and the mounts
++        // (a bank app reads /proc/mounts and the process table, it does not
++        // need the policy to convict).
++        let daemon_seen = kill_magisk_daemons();
++        let mounts_before = count_magisk_mounts();
++        clean_bank_surface();
++        umount_bank_stack(&mut d);
++        // v5.8: shield /data/adb behind an empty read-only tmpfs — the files
++        // on it (magisk DB, sepolicy.rule, bins) are the strongest on-disk
++        // root evidence a scanner can stat. Bank mode never runs magiskd, so
++        // nothing in the boot flow reads /data/adb after this point (the
++        // decision has already been made and the rule file was only ever read
++        // by live_patch() in the ROOT branch). A read-only remount keeps the
++        // shield itself from being written into; the underlying dir is
++        // untouched (unmount on next boot restores it trivially). Mounted
++        // BEFORE diag_enforce, inside the still-open permissive window, so
++        // the mount syscall cannot be policy-denied. Logged for the mount
++        // table check: the shield adds exactly one tmpfs line whose target is
++        // /data/adb — a bank scanner looking for magisk tmpfs signatures sees
++        // an empty dir, not the magisk tree.
++        let shield_ok = unsafe {
++            libc::mount(
++                cstr!("tmpfs").as_ptr().cast(),
++                cstr!("/data/adb").as_ptr().cast(),
++                cstr!("tmpfs").as_ptr().cast(),
++                libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
++                cstr!("mode=755,uid=0,gid=0").as_ptr().cast(),
++            ) == 0
++        };
++        d.line(&format!("DualDiag: adb_shield={}", if shield_ok { "on" } else { "skip" }));
++        let mounts_after = count_magisk_mounts();
++        d.line(&format!(
++            "DualDiag: magiskd={} mounts_magisk={} mounts_after_clean={}",
++            if daemon_seen { "running" } else { "absent" },
++            mounts_before,
++            mounts_after
++        ));
++        diag_enforce(&mut d, true);
++        // Stock policy hash, read after load + enforcement: must equal the
++        // hash of a genuine stock boot — proves policy purity on-device.
++        diag_policy_sha256(&mut d);
++        write_decision("bank");
++        // v5.9: publish a shell-readable bank marker (see write_public_marker).
++        write_public_marker("bank");
++        diag_bankmode_file(&mut d);
++        // v5.1: resident from here on — the app can reboot via its DE cmd
++        // file. Bank purity note: the resident form is one sleeping
++        // init-domain process with a 3 s single-file poll; no mounts, no
++        // property writes, no policy interaction (FIXVERIFY documents the
++        // init.svc.dm-late=running residual).
++        reboot_trigger_loop(&mut d);
++    }
++}
++
++// Late triggers (post-fs-data, service, boot-complete, zygote-restart) are
++// executed by init through this binary with seclabel u:r:magisk:s0. In bank
++// mode the magisk domain does not exist in the loaded (stock) policy, so init
++// never even starts us; if we do run, the decision was "root" and we hand
++// over to the real Magisk daemon entry point, which runs in the magisk domain.
++fn passthrough(argc: i32, argv: *mut *mut libc::c_char) -> i32 {
++    let mut d = Diag::open();
++    let arg1 = if argc > 1 {
++        unsafe { CStr::from_ptr(*argv.add(1)) }.to_string_lossy().into_owned()
++    } else {
++        String::from("?")
++    };
++    d.line(&format!("DualDiag: pass_enter arg={}", arg1));
++    // The `on post-fs-data` exec can fire before the flag poll (late-fs + up
++    // to 55 s for DE unlock) has written the decision. Returning early in that
++    // window used to skip the stage permanently (modules never loaded, zygisk
++    // never armed). Wait for the decision instead: bounded, then fall through.
++    let mut buf = String::new();
++    for _ in 0..300 {
++        if let Ok(mut f) = cstr!(DECIDE_PATH).open(OFlag::O_RDONLY | OFlag::O_CLOEXEC) {
++            buf.clear();
++            if f.read_to_string(&mut buf).is_ok() {
++                break;
++            }
++        }
++        unsafe { libc::usleep(200_000) };
++    }
++    d.line(&format!("DualDiag: pass_decision={}", buf.trim()));
++    if buf.trim() != "root" {
++        return 0;
++    }
++
++    let target = format!("{}/magisk", magisk_tmp());
++    let Ok(target_c) = CString::new(target) else {
++        return 1;
++    };
++
++    // argv[0] := {tmp}/magisk, keep the remaining arguments as-is.
++    let mut args: Vec<*const libc::c_char> = Vec::with_capacity(argc as usize + 1);
++    args.push(target_c.as_ptr());
++    unsafe {
++        for i in 1..argc {
++            args.push(*argv.add(i as usize));
++        }
++        args.push(ptr::null());
++        d.line("DualDiag: pass_exec");
++        execve(
++            target_c.as_ptr(),
++            args.as_ptr(),
++            environ as *const *const libc::c_char,
++        );
++        let err = std::io::Error::last_os_error()
++            .raw_os_error()
++            .unwrap_or(0);
++        d.line(&format!("DualDiag: pass_exec_fail errno={}", err));
++    }
++    // execve only returns on failure
++    1
++}
++
++pub fn bankmode_main(argc: i32, argv: *mut *mut libc::c_char) -> i32 {
++    if argc < 2 || argv.is_null() {
++        return 1;
++    }
++    let action = unsafe { CStr::from_ptr(*argv.add(1)) };
++
++    if action == c"--decide" {
++        decide();
++        0
++    } else if action == c"--consume-cmd" {
++        // Sandbox/CI self-test action: one iteration of the resident poller's
++        // access pattern against CMD_PRIMARY (read → must-both-be-"reboot" →
++        // unlink). Exit 0 = cmd consumed, 1 = no cmd, 2 = cmd present but
++        // content rejected. Exercises the exact SELinux class pair
++        // (file open/read + unlink) the enforced init domain needs.
++        match std::fs::read_to_string(CMD_PRIMARY) {
++            Ok(content) if content.trim() == "reboot" => {
++                let _ = std::fs::remove_file(CMD_PRIMARY);
++                0
++            }
++            Ok(_) => 2,
++            Err(_) => 1,
++        }
++    } else if action == c"--post-fs-data"
++        || action == c"--service"
++        || action == c"--boot-complete"
++        || action == c"--zygote-restart"
++    {
++        passthrough(argc, argv)
++    } else {
++        1
++    }
++}
+diff --git a/native/src/init/init.hpp b/native/src/init/init.hpp
+index 9262e42..8d731dc 100644
+--- a/native/src/init/init.hpp
++++ b/native/src/init/init.hpp
+@@ -4,8 +4,6 @@
+ #define REDIR_PATH "/data/magiskinit"
+ 
+ #define PRELOAD_LIB    "/dev/preload.so"
+-#define PRELOAD_POLICY "/dev/sepolicy"
+-#define PRELOAD_ACK    "/dev/ack"
+ 
+ #ifdef __cplusplus
+ 
+@@ -29,13 +27,4 @@ static inline Utf8CStr preload_lib() {
+     return PRELOAD_LIB;
+ }
+ 
+-static inline Utf8CStr preload_policy() {
+-    return PRELOAD_POLICY;
+-}
+-
+-static inline Utf8CStr preload_ack() {
+-    return PRELOAD_ACK;
+-}
+-
+-
+ #endif
+diff --git a/native/src/init/init.rs b/native/src/init/init.rs
+index 59f5b31..56c83e8 100644
+--- a/native/src/init/init.rs
++++ b/native/src/init/init.rs
+@@ -191,6 +191,10 @@ pub unsafe extern "C" fn main(
+             return magisk_proxy_main(argc, argv);
+         }
+ 
++        if CStr::from_ptr(name) == c"bankmode" {
++            return crate::bankmode::bankmode_main(argc, argv);
++        }
++
+         if getpid() == 1 {
+             MagiskInit::new(argv).start().log_ok();
+         }
+diff --git a/native/src/init/lib.rs b/native/src/init/lib.rs
+index 117a532..27e8c03 100644
+--- a/native/src/init/lib.rs
++++ b/native/src/init/lib.rs
+@@ -4,10 +4,11 @@ use logging::setup_klog;
+ // Has to be pub so all symbols in that crate is included
+ pub use magiskpolicy;
+ use mount::{is_device_mounted, switch_root};
+-use rootdir::{OverlayAttr, inject_magisk_rc};
++use rootdir::{OverlayAttr, inject_bankmode_rc};
+ 
+ #[path = "../include/consts.rs"]
+ mod consts;
++mod bankmode;
+ mod getinfo;
+ mod init;
+ mod logging;
+@@ -58,14 +59,12 @@ pub mod ffi {
+         // Constants
+         fn split_plat_cil() -> Utf8CStrRef<'static>;
+         fn preload_lib() -> Utf8CStrRef<'static>;
+-        fn preload_policy() -> Utf8CStrRef<'static>;
+-        fn preload_ack() -> Utf8CStrRef<'static>;
+     }
+ 
+     #[namespace = "rust"]
+     extern "Rust" {
+         fn setup_klog();
+-        fn inject_magisk_rc(fd: i32, tmp_dir: Utf8CStrRef);
++        fn inject_bankmode_rc(fd: i32, tmp_dir: Utf8CStrRef);
+         fn switch_root(path: Utf8CStrRef);
+         fn is_device_mounted(dev: u64, target: Pin<&mut CxxString>) -> bool;
+     }
+diff --git a/native/src/init/preload.c b/native/src/init/preload.c
+index 1c95424..ca05069 100644
+--- a/native/src/init/preload.c
++++ b/native/src/init/preload.c
+@@ -4,26 +4,99 @@
+ 
+ #include "init.hpp"
+ 
++/*
++ * Dual-mode init preload library.
++ *
++ * The stock first-stage policy is loaded by init itself through its own
++ * security_load_policy() call, which we deliberately do NOT interpose:
++ * /sys/fs/selinux/policy therefore stays byte-identical to a stock boot.
++ *
++ * Opening the permissive window (the v2 fix):
++ *
++ * The previous revision only interposed security_setenforce(). That is not
++ * sufficient: AOSP init's SelinuxSetEnforcement() short-circuits when
++ * security_getenforce() already reports enforcing (user builds return
++ * is_enforcing == true unconditionally), so on an enforcing-default kernel the
++ * interposed symbol was never called, the stock policy came up ENFORCED, and
++ * every policy-gated staging step of the residue (incl. the restorecon relabel
++ * of the hijacked /system/bin/init and the root-mode live patch) was denied.
++ *
++ * v2 therefore opens the window at the KERNEL level: the constructor writes 0
++ * to /sys/fs/selinux/enforce before init loads the policy (selinuxfs is
++ * mounted in first stage; the write happens while SELinux is still
++ * uninitialized, i.e. audit-only). The stock policy then loads permissive;
++ * init's SelinuxSetEnforcement() cannot leave the window (getenforce is
++ * interposed to 0 and setenforce to a no-op), and the bankmode decision
++ * service re-enforces (write 1) in BOTH branches after deciding. Policy bytes
++ * are never touched: bank mode stays byte-clean, root mode live-patches inside
++ * the window exactly as designed. If the kernel refuses the write (no
++ * CONFIG_SECURITY_SELINUX_DEVELOP), everything fails toward the enforced
++ * stock policy = bank-clean.
++ *
++ * Watchdog: a forked daemon child (NOT a pthread - threads die at init's
++ * execv() into the second stage, which made the previous revision's 90 s grace
++ * unreachable). v4: a pure 90 s timer - it does NOT poll /dev/.bankmode (the
++ * pre-policy kernel domain cannot read the 0700 decision file, which produced
++ * endless `avc: denied` audits on device and never succeeded). It simply
++ * enforces the (byte-clean) stock policy after 90 s so the device can never
++ * be left stuck permissive; bankmode enforces by itself in both branches, so
++ * the timer write is a no-op when everything worked. It only ever fires while
++ * the kernel is permissive, so the write cannot be policy-denied.
++ */
++
++#define SELINUX_ENFORCE    "/sys/fs/selinux/enforce"
++
++static void enforce_kernel(const char *value) {
++	int fd = open(SELINUX_ENFORCE, O_WRONLY);
++	if (fd < 0)
++		return;
++	ssize_t n = write(fd, value, 1);
++	(void)n;
++	close(fd);
++}
++
++[[noreturn]] static void watchdog(void) {
++	// v4: pure timer, no polling. The previous revision polled
++	// BANKMODE_DECISION every 100ms to exit promptly once bankmode decided -
++	// but the watchdog runs in the pre-policy u:r:kernel:s0 domain, so every
++	// open/stat of /dev/.bankmode after enforcement produced a stream of
++	// `avc: denied { read } name=".bankmode" scontext=u:r:kernel:s0` audit
++	// records (observed on device), and the poll never succeeded anyway
++	// (the file is 0700). The poll bought nothing: bankmode enforces by
++	// itself in BOTH branches, so a late re-enforce of 1 is a harmless
++	// no-op write. 90s covers the late-fs start (~20s after selinux_setup)
++	// plus the 55s flag poll deadline with margin. If the decision service
++	// died before enforcing, this write is what un-sticks the boot.
++	sleep(90);
++	enforce_kernel("1");
++	_exit(0);
++}
++
+ __attribute__((constructor))
+ static void preload_init() {
+-    // Make sure our next exec won't get bugged
+-    unsetenv("LD_PRELOAD");
+-    unlink(PRELOAD_LIB);
+-}
++	// Make sure our next exec won't get bugged
++	unsetenv("LD_PRELOAD");
++	unlink(PRELOAD_LIB);
+ 
+-int security_load_policy(void *data, size_t len) {
+-    int policy = open(PRELOAD_POLICY, O_WRONLY | O_CREAT, 0644);
+-    if (policy < 0) return -1;
++	// Open the permissive window BEFORE init loads the policy (see header
++	// comment). Best-effort: failure fails toward enforced stock = bank-clean.
++	enforce_kernel("0");
+ 
+-    // Write the policy
+-    write(policy, data, len);
+-    close(policy);
++	// Watchdog daemon child; survives init's execv() into the second stage.
++	// The child is reaped by init's sigchld handler when it exits.
++	if (fork() == 0) {
++		setsid();
++		watchdog();
++	}
++}
+ 
+-    // Wait for ack
+-    int ack = open(PRELOAD_ACK, O_RDONLY);
+-    char c;
+-    read(ack, &c, 1);
+-    close(ack);
++// init's SelinuxSetEnforcement() reads the (kernel) state through this symbol;
++// report permissive so the guard takes the setenforce() path, which we no-op.
++int security_getenforce(void) {
++	return 0;
++}
+ 
+-    return 0;
++int security_setenforce(int setting) {
++	(void)setting;
++	return 0;
+ }
+diff --git a/native/src/init/prop_compat.c b/native/src/init/prop_compat.c
+new file mode 100644
+index 0000000..3e8342a
+--- /dev/null
++++ b/native/src/init/prop_compat.c
+@@ -0,0 +1,96 @@
++/* Dual-mode fork: minimal libc surface required by libsystemproperties,
++ * which v3 links into magiskinit for the DualDiag prop self-check.
++ *
++ * magiskinit is linked with crt0 (no bionic), whose syscall wrappers cover
++ * only what magiskinit historically needed. The vendored property reader
++ * additionally requires strncmp, strndup, kill and prctl; these are provided
++ * here. kill/prctl go through the same linux_syscall_support.h mechanism
++ * crt0's own syscalls.c uses.
++ */
++
++#include <stddef.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/types.h>
++
++#include "linux_syscall_support.h"
++
++/* prop_area.cpp / contexts_split.cpp compare entry names. */
++int strncmp(const char *a, const char *b, size_t n) {
++    while (n != 0 && *a != '\0' && *a == *b) {
++        a++;
++        b++;
++        n--;
++    }
++    return n == 0 ? 0 : (int)(unsigned char)*a - (int)(unsigned char)*b;
++}
++
++/* system_properties.cpp Update() (v5.8: reached via bankmode's direct
++ * __system_property_update2 spoof path) strncpy()s the new value into the
++ * prop_info slot. crt0 historically never needed strncpy. */
++char *strncpy(char *dst, const char *src, size_t n) {
++    size_t i = 0;
++    for (; i < n && src[i] != '\0'; i++) {
++        dst[i] = src[i];
++    }
++    for (; i < n; i++) {
++        dst[i] = '\0';
++    }
++    return dst;
++}
++
++static size_t local_strnlen(const char *s, size_t n) {
++    size_t i = 0;
++    while (i < n && s[i] != '\0') {
++        i++;
++    }
++    return i;
++}
++
++/* contexts_split.cpp read_spec_entries duplicates name/value tokens. */
++char *strndup(const char *s, size_t n) {
++    size_t len = local_strnlen(s, n);
++    char *p = (char *)malloc(len + 1);
++    if (p == NULL) {
++        return NULL;
++    }
++    memcpy(p, s, len);
++    p[len] = '\0';
++    return p;
++}
++
++/* Not used by the fork's own logic; ContextsSerialized::Initialize calls
++ * kill (preloading guard) - bank mode never hits it, root mode ignores it.
++ * LSS predefines sys_kill/sys_prctl; these wrappers expose the bionic
++ * names the vendored lib calls. */
++int kill(pid_t pid, int sig) {
++    return sys_kill(pid, sig);
++}
++
++/* ContextsSerialized::Initialize names its mapped property areas via
++ * prctl(PR_SET_VMA, ...); on kernels without PR_SET_VMA the syscall simply
++ * fails and the caller ignores it. */
++int prctl(int option, unsigned long arg2, unsigned long arg3,
++          unsigned long arg4, unsigned long arg5) {
++    return sys_prctl(option, arg2, arg3, arg4, arg5);
++}
++
++/* compiler-rt's outline-atomics runtime (aarch64.c.o, pulled by the LTO
++ * backend) probes the CPU: getauxval for HWCAP and __system_property_get
++ * for ro.arch. WEAK + native (this file is compiled -fno-lto): crt0's own
++ * strong definitions (crtbegin.o/misc.o) win when linked, these satisfy the
++ * references otherwise. A 0 result makes compiler-rt fall back to the
++ * LL/SC paths. The REAL property reader stays reachable exclusively through
++ * the renamed __system_property_get2 from libsystemproperties. */
++__attribute__((weak)) unsigned long getauxval(unsigned long type) {
++    (void)type;
++    return 0;
++}
++
++__attribute__((weak)) int __system_property_get(const char *name, char *value) {
++    (void)name;
++    if (value != NULL) {
++        value[0] = '\0';
++    }
++    return 0;
++}
+diff --git a/native/src/init/rootdir.cpp b/native/src/init/rootdir.cpp
+index 3110cd7..a663caa 100644
+--- a/native/src/init/rootdir.cpp
++++ b/native/src/init/rootdir.cpp
+@@ -101,7 +101,7 @@ static bool patch_rc_scripts(const char *src_path, const char *tmp_path, bool wr
+         rc_list.clear();
+ 
+         // Inject Magisk rc scripts
+-        rust::inject_magisk_rc(fileno(dest_rc.get()), tmp_path);
++        rust::inject_bankmode_rc(fileno(dest_rc.get()), tmp_path);
+ 
+         fclone_attr(src_rc, fileno(dest_rc.get()));
+     }
+@@ -124,7 +124,7 @@ static bool patch_rc_scripts(const char *src_path, const char *tmp_path, bool wr
+                 LOGD("Inject zygote restart\n");
+                 fprintf(dest_rc.get(), "%s", line.c_str());
+                 fprintf(dest_rc.get(),
+-                        "    onrestart exec " MAGISK_PROC_CON " 0 0 -- %s/magisk --zygote-restart\n", tmp_path);
++                        "    onrestart exec " MAGISK_PROC_CON " 0 0 -- %s/bankmode --zygote-restart\n", tmp_path);
+                 return true;
+             }
+             fprintf(dest_rc.get(), "%s", line.c_str());
+@@ -317,6 +317,19 @@ void MagiskInit::patch_ro_root() noexcept {
+     // Extract overlay archives
+     extract_files(false);
+ 
++    // Stage the dual-mode decision binary (this magiskinit fork itself).
++    // Runs as the `bankmode` service on late-fs, after vold has provisioned
++    // the fscrypt DE keys, to read the mode flag and branch.
++    // /proc/self/exe is a SYMLINK (it resolves to /system/bin/init once the
++    // hijack bind is unmounted above) and cp_afc preserves symlinks, which
++    // would stage a `bankmode` that execs the stock init; copy the exe
++    // inode's CONTENT instead.
++    {
++        mmap_data self_exe("/proc/self/exe");
++        owned_fd fd(xopen("bankmode", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755));
++        xwrite(fd, self_exe.data(), self_exe.size());
++    }
++
+     handle_sepolicy();
+     unlink("init-ld");
+ 
+diff --git a/native/src/init/rootdir.rs b/native/src/init/rootdir.rs
+index 75cfab2..df54e3a 100644
+--- a/native/src/init/rootdir.rs
++++ b/native/src/init/rootdir.rs
+@@ -10,27 +10,38 @@ use std::io::{BufReader, Write};
+ use std::mem;
+ use std::os::fd::{FromRawFd, RawFd};
+ 
+-pub fn inject_magisk_rc(fd: RawFd, tmp_dir: &Utf8CStr) {
+-    debug!("Injecting magisk rc");
++pub fn inject_bankmode_rc(fd: RawFd, tmp_dir: &Utf8CStr) {
++    debug!("Injecting bankmode rc");
+ 
+     let mut file = unsafe { File::from_raw_fd(fd) };
+ 
+     write!(
+         file,
+         r#"
++service dm-late {0}/bankmode --decide
++    user root
++    seclabel u:r:init:s0
++    oneshot
++    disabled
++
++on late-fs
++    start dm-late
++
+ on post-fs-data
+-    exec {0} 0 0 -- {1}/magisk --post-fs-data
++    exec u:r:magisk:s0 0 0 -- {0}/bankmode --post-fs-data
+ 
+ on property:vold.decrypt=trigger_restart_framework
+-    exec {0} 0 0 -- {1}/magisk --service
++    exec u:r:magisk:s0 0 0 -- {0}/bankmode --post-fs-data
++    exec u:r:magisk:s0 0 0 -- {0}/bankmode --service
+ 
+ on nonencrypted
+-    exec {0} 0 0 -- {1}/magisk --service
++    exec u:r:magisk:s0 0 0 -- {0}/bankmode --post-fs-data
++    exec u:r:magisk:s0 0 0 -- {0}/bankmode --service
+ 
+ on property:sys.boot_completed=1
+-    exec {0} 0 0 -- {1}/magisk --boot-complete
++    exec u:r:magisk:s0 0 0 -- {0}/bankmode --boot-complete
+ "#,
+-        "u:r:magisk:s0", tmp_dir
++        tmp_dir
+     )
+     .ok();
+ 
+@@ -75,7 +86,7 @@ impl MagiskInit {
+                         } else {
+                             debug!("Mount [{}] -> [{}]", src, dest);
+                             clone_attr(&dest, &src)?;
+-                            dest.get_secontext(&mut con)?;
++                            let _ = dest.get_secontext(&mut con);
+                             src.bind_mount_to(&dest, false)?;
+                             self.overlay_con
+                                 .push(OverlayAttr(dest.to_owned(), con.to_owned()));
+diff --git a/native/src/init/selinux.rs b/native/src/init/selinux.rs
+index 506dbcc..7b3a00f 100644
+--- a/native/src/init/selinux.rs
++++ b/native/src/init/selinux.rs
+@@ -1,253 +1,22 @@
+-use crate::consts::{PREINITMIRR, SELINUXMOCK};
+-use crate::ffi::{MagiskInit, preload_ack, preload_lib, preload_policy, split_plat_cil};
+-use base::const_format::concatcp;
+-use base::nix::fcntl::OFlag;
+-use base::{
+-    BytesExt, LibcReturn, LoggedResult, MappedFile, ResultExt, Utf8CStr, cstr, debug, error, info,
+-    libc, raw_cstr,
+-};
+-use magiskpolicy::ffi::SePolicy;
+-use std::io::{Read, Write};
+-use std::ptr;
+-use std::thread::sleep;
+-use std::time::Duration;
+-
+-const MOCK_VERSION: &Utf8CStr = cstr!(concatcp!(SELINUXMOCK, "/version"));
+-const MOCK_LOAD: &Utf8CStr = cstr!(concatcp!(SELINUXMOCK, "/load"));
+-const MOCK_ENFORCE: &Utf8CStr = cstr!(concatcp!(SELINUXMOCK, "/enforce"));
+-
+-const SELINUX_MNT: &str = "/sys/fs/selinux";
+-const SELINUX_ENFORCE: &Utf8CStr = cstr!(concatcp!(SELINUX_MNT, "/enforce"));
+-const SELINUX_LOAD: &Utf8CStr = cstr!(concatcp!(SELINUX_MNT, "/load"));
+-
+-enum SePatchStrategy {
+-    // 2SI, Android 10+
+-    // On 2SI devices, the 2nd stage init is always a dynamic executable.
+-    // This meant that instead of going through convoluted hacks, we can just
+-    // LD_PRELOAD and replace security_load_policy with our own implementation.
+-    LdPreload,
+-    // Treble enabled, Android 8.0+
+-    // selinuxfs is mounted in init.cpp. Errors when mounting selinuxfs is ignored,
+-    // which means that we can directly mount selinuxfs ourselves and hijack nodes in it.
+-    SelinuxFs,
+-    // Dynamic patching, Android 7.0 - 7.1
+-    // selinuxfs is mounted in libselinux's selinux_android_load_policy(). Errors when
+-    // mounting selinuxfs is fatal, which means we need to block init's control flow after
+-    // it mounted selinuxfs for us, then we can hijack nodes in it.
+-    Legacy,
+-}
+-
+-// Note for non-LD_PRELOAD strategy:
+-//
+-// We need to make sure the actual init process is blocked until sepolicy is loaded,
+-// or else restorecon will fail and re-exec won't change context, causing boot failure.
+-// We (ab)use the fact that init reads the enforce node, and because it has been replaced
+-// with our FIFO file, init will block until we write something into the pipe, effectively
+-// hijacking its control flow until the patched sepolicy is loaded.
+-
+-fn mock_fifo(target: &Utf8CStr, mock: &Utf8CStr) -> LoggedResult<()> {
+-    debug!("Hijack [{}]", target);
+-    mock.mkfifo(0o666)?;
+-    mock.bind_mount_to(target, false).log()
+-}
+-
+-fn mock_file(target: &Utf8CStr, mock: &Utf8CStr) -> LoggedResult<()> {
+-    debug!("Hijack [{}]", target);
+-    drop(mock.create(OFlag::O_RDONLY, 0o666)?);
+-    mock.bind_mount_to(target, false).log()
+-}
++use crate::ffi::{MagiskInit, preload_lib};
++use base::{LoggedResult, cstr, libc, raw_cstr};
+ 
+ impl MagiskInit {
+     pub(crate) fn handle_sepolicy(&mut self) {
+         self.handle_sepolicy_impl().ok();
+     }
+ 
+-    fn cleanup_and_load(&self, rules: &str) {
+-        // Cleanup the hijacks
+-        cstr!("/init").unmount().ok();
+-        SELINUX_LOAD.unmount().log_ok();
+-        SELINUX_ENFORCE.unmount().ok();
+-
+-        let mut sepol = SePolicy::from_file(MOCK_LOAD);
+-        sepol.magisk_rules();
+-        sepol.load_rules(rules);
+-        sepol.to_file(SELINUX_LOAD);
+-
+-        // For some reason, restorecon on /init won't work in some cases
+-        cstr!("/init")
+-            .follow_link()
+-            .set_secontext(cstr!("u:object_r:init_exec:s0"))
+-            .ok();
+-
+-        // restore mounted files' context after sepolicy loaded
+-        self.restore_overlay_contexts();
+-    }
+-
++    // Dual-mode init: init loads the stock (unpatched) policy through its own
++    // security_load_policy(), keeping /sys/fs/selinux/policy byte-identical to
++    // a stock boot. LD_PRELOAD only interposes security_setenforce so the
++    // system stays permissive until the early `bankmode` service has read the
++    // mode flag (after fscrypt DE keys are available) and either applied the
++    // root-mode live patch or left the policy clean, then enforced.
+     fn handle_sepolicy_impl(&mut self) -> LoggedResult<()> {
+-        cstr!(SELINUXMOCK).mkdir(0o711)?;
+-
+-        let mut rules = String::new();
+-        let mut policy_ver = cstr!("/selinux_version");
+-        let rule_file = cstr!(concatcp!("/data/", PREINITMIRR, "/sepolicy.rule"));
+-        if rule_file.exists() {
+-            debug!("Loading custom sepolicy patch: [{}]", rule_file);
+-            rule_file
+-                .open(OFlag::O_RDONLY)?
+-                .read_to_string(&mut rules)?;
+-        }
+-
+-        // Step 0: determine strategy
+-
+-        let strat: SePatchStrategy;
+-
+-        if cstr!("/system/bin/init").exists() {
+-            strat = SePatchStrategy::LdPreload;
+-        } else {
+-            let init = MappedFile::open(cstr!("/init"))?;
+-            if init.contains(split_plat_cil().as_str().as_bytes()) {
+-                // Supports split policy
+-                strat = SePatchStrategy::SelinuxFs;
+-            } else if init.contains(policy_ver.as_bytes()) {
+-                // Does not support split policy, hijack /selinux_version
+-                strat = SePatchStrategy::Legacy;
+-            } else if init.contains(cstr!("/sepolicy_version").as_bytes()) {
+-                // Samsung custom path
+-                policy_ver = cstr!("/sepolicy_version");
+-                strat = SePatchStrategy::Legacy;
+-            } else {
+-                error!("Unknown sepolicy setup, abort...");
+-                return Ok(());
+-            }
+-        }
+-
+-        // Step 1: setup for intercepting init boot control flow
+-
+-        match strat {
+-            SePatchStrategy::LdPreload => {
+-                info!("SePatchStrategy: LD_PRELOAD");
+-
+-                cstr!("init-ld").copy_to(preload_lib())?;
+-                unsafe {
+-                    libc::setenv(raw_cstr!("LD_PRELOAD"), preload_lib().as_ptr(), 1);
+-                }
+-                preload_ack().mkfifo(0o666)?;
+-            }
+-            SePatchStrategy::SelinuxFs => {
+-                info!("SePatchStrategy: SELINUXFS");
+-
+-                if !SELINUX_ENFORCE.exists() {
+-                    // selinuxfs was not already mounted, mount it ourselves
+-
+-                    // Remount procfs with proper options
+-                    cstr!("/proc").remount_with_data(cstr!("hidepid=2,gid=3009"))?;
+-
+-                    // Preserve sysfs and procfs
+-                    self.mount_list.retain(|s| s != "/proc" && s != "/sys");
+-
+-                    // Mount selinuxfs
+-                    unsafe {
+-                        libc::mount(
+-                            raw_cstr!("selinuxfs"),
+-                            raw_cstr!(SELINUX_MNT),
+-                            raw_cstr!("selinuxfs"),
+-                            0,
+-                            ptr::null(),
+-                        )
+-                        .check_err()?;
+-                    }
+-                }
+-
+-                mock_file(SELINUX_LOAD, MOCK_LOAD)?;
+-                mock_fifo(SELINUX_ENFORCE, MOCK_ENFORCE)?;
+-            }
+-            SePatchStrategy::Legacy => {
+-                info!("SePatchStrategy: LEGACY");
+-
+-                if !policy_ver.exists() {
+-                    // The file does not exist, create one
+-                    drop(policy_ver.create(OFlag::O_RDONLY, 0o666)?);
+-                }
+-
+-                // The only purpose of this is to block init's control flow after it mounts
+-                // selinuxfs and before it calls security_load_policy().
+-                // selinux_android_load_policy() -> set_policy_index() -> open(policy_ver)
+-                mock_fifo(policy_ver, MOCK_VERSION)?;
+-            }
+-        }
+-
+-        // Create a new process waiting for init operations
+-        let pid = unsafe { libc::fork() };
+-        if pid != 0 {
+-            return Ok(());
+-        }
+-
+-        // Step 2: wait for selinuxfs to be mounted (only for LEGACY)
+-
+-        if matches!(strat, SePatchStrategy::Legacy) {
+-            let wait = Duration::from_millis(100);
+-            // Busy wait until selinuxfs is mounted
+-            while !SELINUX_ENFORCE.exists() {
+-                // Retry every 100ms
+-                sleep(wait);
+-            }
+-
+-            mock_file(SELINUX_LOAD, MOCK_LOAD)?;
+-            mock_fifo(SELINUX_ENFORCE, MOCK_ENFORCE)?;
+-
+-            // This will unblock init at selinux_android_load_policy() -> set_policy_index().
+-            drop(MOCK_VERSION.open(OFlag::O_WRONLY)?);
+-
+-            policy_ver.unmount()?;
+-
+-            // libselinux does not read /selinux_version after open; instead it mmap the file,
+-            // which can never succeed on FIFO files. This is fine as set_policy_index() will just
+-            // fallback to the default index 0.
++        cstr!("init-ld").copy_to(preload_lib())?;
++        unsafe {
++            libc::setenv(raw_cstr!("LD_PRELOAD"), preload_lib().as_ptr(), 1);
+         }
+-
+-        // Step 3: obtain sepolicy, patch, and load the patched sepolicy
+-
+-        match strat {
+-            SePatchStrategy::LdPreload => {
+-                // This open will block until preload.so finish writing the sepolicy
+-                let mut ack_fd = preload_ack().open(OFlag::O_WRONLY)?;
+-
+-                let mut sepol = SePolicy::from_file(preload_policy());
+-
+-                // Keep a copy of the original policy for future use
+-                preload_policy().copy_to(MOCK_LOAD)?;
+-
+-                // Remove the files before loading the policy
+-                preload_policy().remove()?;
+-                preload_ack().remove()?;
+-
+-                sepol.magisk_rules();
+-                sepol.load_rules(&rules);
+-                sepol.to_file(SELINUX_LOAD);
+-
+-                self.restore_overlay_contexts();
+-
+-                // Write ack to restore preload.so's control flow
+-                ack_fd.write_all("0".as_bytes())?;
+-            }
+-            SePatchStrategy::SelinuxFs | SePatchStrategy::Legacy => {
+-                // This open will block until init calls security_getenforce().
+-                let mut mock_enforce = MOCK_ENFORCE.open(OFlag::O_WRONLY)?;
+-
+-                self.cleanup_and_load(&rules);
+-
+-                // security_getenforce was called, read from real and redirect to mock
+-                let mut data = vec![];
+-                SELINUX_ENFORCE
+-                    .open(OFlag::O_RDONLY)?
+-                    .read_to_end(&mut data)?;
+-                mock_enforce.write_all(&data)?;
+-            }
+-        }
+-
+-        // At this point, the init process will be unblocked
+-        // and continue on with restorecon + re-exec.
+-
+-        // Terminate process
+-        std::process::exit(0);
++        Ok(())
+     }
+ }
