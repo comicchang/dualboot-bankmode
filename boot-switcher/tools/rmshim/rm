@@ -1,0 +1,59 @@
+#!/bin/bash
+# Build-environment `rm` shim.
+#
+# The workstation rewrites `rm` into a trash wrapper that fails on
+# non-existent paths, which breaks ndk-build's internal cleanup rules
+# (`rm -f` of .o files / globs that may not exist yet).
+#
+# This shim restores GNU rm semantics for the build tree:
+#   - existing targets are moved to the trash (respecting the security hook)
+#   - non-existent targets are silently skipped when -f is given (ndk-build
+#     always uses -f), and reported only for plain `rm`
+#   - -r/-rf recurse via trash on the top-level target
+#   - /tmp targets are deleted directly by /bin/rm like the stock wrapper
+
+force=0
+verbose=0
+seen_dd=0
+flags=()
+tmp_targets=()
+trash_targets=()
+missing=()
+
+for arg in "$@"; do
+  if [ "$seen_dd" = 1 ]; then
+    case "$arg" in
+      /tmp/*|/private/tmp/*|/var/tmp/*) tmp_targets+=("$arg") ;;
+      *) trash_targets+=("$arg") ;;
+    esac
+    continue
+  fi
+  case "$arg" in
+    --) seen_dd=1; flags+=("$arg") ;;
+    -f|-rf|-fr|-Rf|-fR|-frf|-rRf|-fRr|-R) force=1 ;;
+    -v) verbose=1 ;;
+    -*) force=1 ;;  # combined flags including f; treat as forced
+    /tmp/*|/private/tmp/*|/var/tmp/*) tmp_targets+=("$arg") ;;
+    *) trash_targets+=("$arg") ;;
+  esac
+done
+
+rc=0
+for t in "${trash_targets[@]}"; do
+  if [ -e "$t" ] || [ -L "$t" ]; then
+    /usr/bin/trash "$t" || rc=$?
+  else
+    if [ "$force" = 1 ]; then
+      :
+    else
+      echo "rm: cannot remove '$t': No such file or directory" >&2
+      rc=1
+    fi
+  fi
+done
+
+if [ ${#tmp_targets[@]} -gt 0 ]; then
+  /bin/rm -f "${tmp_targets[@]}" || rc=$?
+fi
+
+exit $rc

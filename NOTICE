@@ -1,0 +1,11 @@
+DualInit + BankMode
+Copyright (c) 2026 Contributors
+
+Component Licensing:
+- boot-switcher/ (DualInit Magisk v31.1 fork patch & repack tools):
+  Licensed under the GNU General Public License v3.0 (GPL-3.0); see LICENSE and boot-switcher/LICENSE.
+  References AOSP boot image utilities (`mkbootimg` / `unpack_bootimg`), which are licensed under Apache-2.0.
+- app/ (BankMode Android companion switcher app):
+  Licensed under the Apache License, Version 2.0 (Apache-2.0); see app/LICENSE.
+
+This repository does NOT distribute OEM stock firmware images, proprietary binaries, signing keystores, or user data.

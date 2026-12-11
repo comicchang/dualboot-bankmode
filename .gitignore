@@ -1,0 +1,53 @@
+# 1. Local secrets & runtime configs
+.env
+.env.*
+!.env.example
+/.envs/
+*.jks
+*.keystore
+*.pem
+*.key
+
+# 2. Build outputs & Android / NDK artifacts
+out/
+app/out/
+boot-switcher/out/
+boot-switcher/Magisk/
+boot-switcher/tools/core/
+boot-switcher/tools/mkbootimg/
+*.apk
+*.dex
+*.jar
+*.class
+*.img
+*.cpio
+*.lz4
+*.bin
+
+# 3. Diagnostic dumps & raw logs
+boot-switcher/diag/sandbox/
+boot-switcher/diag/fork_init
+boot-switcher/diag/*.strace
+*.log
+
+# 4. Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 5. OS & editor junk
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
+
+# 6. Temporary & scratch files
+tmp/
+*.tmp
+*.bak
+
+# 7. Unverified media/screenshots
+*.mp4
+*.mov

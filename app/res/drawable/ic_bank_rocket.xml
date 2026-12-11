@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 火箭：一键「自动过银行」；修版=正经火箭剪影（原 path 误成同步箭头） -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 箭体 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,2 C14.5,4.5 15.5,8 15.5,11 L15.5,15 L8.5,15 L8.5,11 C8.5,8 9.5,4.5 12,2 Z" />
+    <!-- 尾翼 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M8.5,11 L5.5,16.5 L8.5,14.8 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M15.5,11 L18.5,16.5 L15.5,14.8 Z" />
+    <!-- 尾焰 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M10.4,16 L13.6,16 L12,21.5 Z" />
+</vector>
