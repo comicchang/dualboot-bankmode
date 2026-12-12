@@ -7,6 +7,7 @@
         <package android:name="moe.shizuku.privileged.api" />
     </queries>
     <application android:label="BankMode" android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:defaultToDeviceProtectedStorage="true">
         <activity android:name=".MainActivity" android:exported="true"

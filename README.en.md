@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/icon.svg" width="84" height="84" alt="DualBoot BankMode Icon" />
+
 # dualboot-bankmode (DualInit + BankMode)
 
 **One `init_boot` image, two clean Android profiles: switch between Full Root Work Mode and Stock-Clean Bank Mode on-device.**

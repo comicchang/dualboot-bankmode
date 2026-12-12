@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/icon.svg" width="84" height="84" alt="DualBoot BankMode Icon" />
+
 # dualboot-bankmode（DualInit + BankMode）
 
 **一份 `init_boot` 镜像，一键切换「工作模式（完整 Root）」与「银行模式（纯净原厂态）」**
