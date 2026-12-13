@@ -1,4 +1,4 @@
-package com.local.bankmode;
+package com.ooxxcc.bankmode;
 
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -11,7 +11,6 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.StateListDrawable;
 import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.style.ImageSpan;
@@ -29,12 +28,15 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.TimeUnit;
 
 /**
  * BankMode — DualInit 双态启动伴侣控制应用（工作模式 Root ↔ 银行模式纯净原厂态）。
@@ -43,6 +45,8 @@ import java.io.OutputStream;
  * 供 DualInit 早期启动阶段分流；无需修改分区、无需 SHA 校验，银行态无 Root 也可直接切回工作态。
  */
 public class MainActivity extends Activity {
+
+    private static final Object FLAG_IO_LOCK = new Object();
 
     /** Boot-time mode flag in device-protected storage; "root" or "bank", missing = bank. */
     private File flagFile;
@@ -273,52 +277,7 @@ public class MainActivity extends Activity {
         extraCard.addView(eyebrow("辅助通道", BLUE));
 
         Button shizukuBtn = iconButton("立即重启", "@drawable/ic_bank_lock");
-        shizukuBtn.setOnClickListener(v -> new Thread(() -> {
-            // 1) cmd trigger file: kept for forward compatibility, but v5.8 was
-            //    measured on-device to NOT reboot (dm-late poll never consumed it;
-            //    uptime stayed 3012s after writing). Do not rely on it.
-            boolean cmdWritten = writeTriggerFile("reboot");
-            if (cmdWritten) {
-                log("重启触发文件已写入（注意：v5.8 实测不生效，不能依赖）");
-            } else {
-                log("!! 重启触发文件写入失败");
-            }
-            // 2) su available -> instant reboot
-            String id = su("id");
-            if (id != null && id.contains("uid=0")) {
-                log("su 可用，走 su 重启通道加速");
-                su("reboot");
-                toast("已通过 su 下发重启");
-                return;
-            }
-            // 3) Shizuku (service started externally via adb/wireless debug)
-            Context app = getApplicationContext();
-            if (ShizukuHelper.isServiceUp(app, 4000)) {
-                ShizukuHelper.setPermissionPrompt(() -> toast("请在 Shizuku 授权弹窗点「允许」"));
-                if (!ShizukuHelper.isAuthorized()) {
-                    log("Shizuku 服务在，未授权本应用——发起 requestPermission（会弹授权框）");
-                    ShizukuHelper.attach(app);
-                    if (!ShizukuHelper.requestPermission(16777)) {
-                        log("!! requestPermission 发起失败");
-                        toast("无法发起授权请求，请到 Shizuku 应用「应用管理」手动允许 BankMode");
-                        return;
-                    }
-                    if (!waitAuthorized(20000)) {
-                        log("!! 等待授权超时（20s）");
-                        toast("授权未完成：请到 Shizuku 应用「应用管理」允许 BankMode 后重试");
-                        return;
-                    }
-                    log("授权完成");
-                }
-                int code = ShizukuHelper.execReboot(app);
-                toast(code == ShizukuHelper.OK ? "已通过 Shizuku 下发重启"
-                        : "Shizuku 重启失败 (code=" + code + ")，长按电源键手动重启");
-                return;
-            }
-            // 4) neither su nor Shizuku: no verified reboot channel remains
-            log("su 与 Shizuku 均不可用；cmd 轮询在 v5.8 已验证不生效");
-            toast("无法自动重启：请长按电源键手动重启（flag 已写入，重启后生效）");
-        }).start());
+        shizukuBtn.setOnClickListener(v -> new Thread(() -> rebootViaBestChannel(null)).start());
         extraCard.addView(shizukuBtn, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(48)));
 
@@ -343,8 +302,8 @@ public class MainActivity extends Activity {
         sllp.topMargin = dp(2);
         pad.addView(summaryLine, sllp);
 
-        rootBtn.setOnClickListener(v -> new Thread(() -> writeFlag("root")).start());
-        bankBtn.setOnClickListener(v -> new Thread(() -> writeFlag("bank")).start());
+        rootBtn.setOnClickListener(v -> new Thread(() -> writeFlag("root", true)).start());
+        bankBtn.setOnClickListener(v -> new Thread(() -> writeFlag("bank", true)).start());
 
         // ------------------------------------------------ log card
         LinearLayout logCard = card();
@@ -369,10 +328,22 @@ public class MainActivity extends Activity {
 
         new Thread(this::refreshStatus).start();
 
-        String extra = getIntent() == null ? null : getIntent().getStringExtra("flag");
-        if ("root".equals(extra) || "bank".equals(extra)) {
-            log("收到指令: flag=" + extra);
-            new Thread(() -> writeFlag(extra)).start();
+        // 外部 Intent 传入的 flag 必须经用户显式确认后再写入，且消费后移除 extra 防止 recreate 重放
+        if (getIntent() != null) {
+            final String extra = getIntent().getStringExtra("flag");
+            if ("root".equals(extra) || "bank".equals(extra)) {
+                getIntent().removeExtra("flag");
+                String label = "root".equals(extra) ? "工作模式 (Root)" : "银行模式 (纯净原厂态)";
+                new AlertDialog.Builder(this)
+                        .setTitle("确认切换下次启动模式")
+                        .setMessage("收到外部切换请求，是否将下次启动模式设为「" + label + "」？")
+                        .setPositiveButton("确认写入", (d, w) -> {
+                            log("用户已确认外部切换请求: flag=" + extra);
+                            new Thread(() -> writeFlag(extra, true)).start();
+                        })
+                        .setNegativeButton("拒绝", (d, w) -> log("已拒绝外部 flag=" + extra + " 请求"))
+                        .show();
+            }
         }
 
         // Boot-completed path (directBootAware): auto-launch the marked bank
@@ -481,54 +452,81 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Write marker, queue bank mode, reboot over the best available channel. */
+    /** 顺序写自动过银行标记 + 同步写 bank 标志（写成功才重启），杜绝先重启后写标志竞态。 */
     private void runAutoBankSwitch(String pkg) {
-        try {
-            File tmp = new File(autoBankFile.getParentFile(), ".auto_bank.tmp");
-            java.io.FileWriter w = new java.io.FileWriter(tmp);
-            w.write(pkg);
-            w.flush();
-            w.close();
-            if (!tmp.renameTo(autoBankFile)) {
-                throw new java.io.IOException("rename 失败");
+        synchronized (FLAG_IO_LOCK) {
+            try {
+                File tmp = new File(autoBankFile.getParentFile(), ".auto_bank.tmp");
+                try (FileWriter w = new FileWriter(tmp)) {
+                    w.write(pkg);
+                    w.flush();
+                }
+                if (!tmp.renameTo(autoBankFile)) {
+                    throw new IOException("rename 失败");
+                }
+                log("自动过银行标记已写入: " + pkg);
+            } catch (IOException e) {
+                log("!! 写入自动过银行标记失败: " + e.getMessage());
+                toast("写入自动过银行标记失败，已中止重启");
+                return;
             }
-            log("自动过银行标记已写入: " + pkg);
-        } catch (java.io.IOException e) {
-            log("!! 写入自动过银行标记失败: " + e.getMessage());
+        }
+        // 在同一工作线程内同步落盘 bank 标志，确保标志落盘成功后再发起重启
+        if (!writeFlag("bank", false)) {
+            log("!! 银行模式标志写入失败，已中止重启以避免进入错误模式");
+            toast("银行模式标志写入失败，已中止重启");
             return;
         }
-        new Thread(() -> writeFlag("bank")).start(); // queues bank profile + dialog banner
-        log("正在重启以生效…");
-        Context app = getApplicationContext();
-        // 1) cmd trigger file first: works without root (fork-side poller)
-        boolean cmdWritten = writeTriggerFile("reboot");
-        // 2) su for instant reboot
+        log("银行模式标志已落盘，正在通过可用通道重启…");
+        rebootViaBestChannel(null);
+    }
+
+    /**
+     * 统一重启通道（三处重启入口共用）：su → Shizuku → 诚实提示手动长按电源键。
+     * cmd 触发文件仅作兼容附写，不向用户承诺其会触发自动重启。
+     */
+    private void rebootViaBestChannel(Runnable onFallbackManual) {
+        writeTriggerFile("reboot");
         String id = su("id");
         if (id != null && id.contains("uid=0")) {
+            log("su 可用，通过 su 下发重启");
             su("reboot");
             toast("已通过 su 下发重启");
             return;
         }
-        // 3) Shizuku (service started externally via adb/wireless debug)
-        if (ShizukuHelper.isServiceUp(app, 3000)) {
+        Context app = getApplicationContext();
+        if (ShizukuHelper.isServiceUp(app, 4000)) {
+            ShizukuHelper.setPermissionPrompt(() -> toast("请在 Shizuku 授权弹窗点「允许」"));
             if (!ShizukuHelper.isAuthorized()) {
-                ShizukuHelper.setPermissionPrompt(() -> toast("请在 Shizuku 授权弹窗点「允许」"));
+                log("Shizuku 服务在，未授权本应用——发起 requestPermission");
                 ShizukuHelper.attach(app);
-                ShizukuHelper.requestPermission(16777);
-                if (!waitAuthorized(20000)) {
-                    toast("授权未完成：重启触发文件已写入，请到 Shizuku 允许 BankMode 或长按电源键手动重启");
+                if (!ShizukuHelper.requestPermission(16777)) {
+                    log("!! requestPermission 发起失败");
+                    toast("无法发起授权请求，请到 Shizuku 允许 BankMode 或长按电源键手动重启");
+                    if (onFallbackManual != null) onFallbackManual.run();
                     return;
                 }
+                if (!waitAuthorized(20000)) {
+                    log("!! 等待 Shizuku 授权超时（20s）");
+                    toast("授权未完成：请到 Shizuku 允许 BankMode 或长按电源键手动重启");
+                    if (onFallbackManual != null) onFallbackManual.run();
+                    return;
+                }
+                log("Shizuku 授权完成");
             }
             int code = ShizukuHelper.execReboot(app);
-            toast(code == ShizukuHelper.OK ? "已通过 Shizuku 下发重启"
-                    : "Shizuku 重启失败 (code=" + code + ")，长按电源键手动重启");
-        } else {
-            log("su 与 Shizuku 均不可用；依赖 cmd 触发文件（fork 轮询）");
-            toast(cmdWritten
-                    ? "重启触发文件已写入；若 10 秒内未重启请长按电源键手动重启"
-                    : "无法下发重启：请长按电源键手动重启");
+            if (code == ShizukuHelper.OK) {
+                toast("已通过 Shizuku 下发重启");
+                return;
+            }
+            log("!! Shizuku 重启失败 (code=" + code + ")");
+            toast("Shizuku 重启失败 (code=" + code + ")，请长按电源键手动重启");
+            if (onFallbackManual != null) onFallbackManual.run();
+            return;
         }
+        log("su 与 Shizuku 均不可用，需手动长按电源键重启");
+        toast("无法自动重启（无 su / Shizuku）：标志已写好，请长按电源键手动重启");
+        if (onFallbackManual != null) onFallbackManual.run();
     }
 
     /** Poll ShizukuHelper.isAuthorized() until granted or timeout. */
@@ -554,11 +552,7 @@ public class MainActivity extends Activity {
             if (autoBankFile == null || !autoBankFile.exists()) {
                 return;
             }
-            byte[] buf = new byte[256];
-            java.io.FileInputStream in = new java.io.FileInputStream(autoBankFile);
-            int n = in.read(buf);
-            in.close();
-            String pkg = n <= 0 ? null : new String(buf, 0, n, "UTF-8").trim();
+            String pkg = readSmallFile(autoBankFile);
             if (!autoBankFile.delete()) {
                 log("!! 自动过银行标记删除失败，本计划仅执行一次");
             }
@@ -631,30 +625,20 @@ public class MainActivity extends Activity {
         go.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         go.setPadding(dp(18), dp(10), dp(18), dp(10));
         go.setBackground(rounded(ACCENT, 0, 14));
-        go.setOnClickListener(x -> new Thread(() -> {
-            // 1) write trigger file: fork-side init service picks it up (works without root)
-            boolean cmdWritten = writeTriggerFile("reboot");
-            // 2) try direct su reboot (instant when root is available)
-            String r = su("reboot");
-            runOnUiThread(() -> {
-                if (postWriteDialog != dialog || !dialog.isShowing()) return;
-                msg.setText("正在重启…");
-                go.setText("正在重启…");
-                go.setEnabled(false);
-                go.setAlpha(0.5f);
-                if (cmdWritten) {
-                    log("重启指令已发送…");
-                } else {
-                    log("!! 重启触发文件写入失败" + (r != null ? "（已通过 su 重启）" : "，请长按电源键手动重启"));
-                }
-            });
-            // 3) still alive after 5s → trigger service missing (old image): manual fallback
-            new Handler(Looper.getMainLooper()).postDelayed(() -> {
+        go.setOnClickListener(x -> {
+            msg.setText("正在尝试通过 su / Shizuku 重启…");
+            go.setText("重启中…");
+            go.setEnabled(false);
+            go.setAlpha(0.5f);
+            new Thread(() -> rebootViaBestChannel(() -> runOnUiThread(() -> {
                 if (postWriteDialog == dialog && dialog.isShowing()) {
-                    msg.setText("重启较慢——请长按电源键手动重启");
+                    msg.setText("无可用自动重启通道——请长按电源键手动重启");
+                    go.setText("重试重启");
+                    go.setEnabled(true);
+                    go.setAlpha(1f);
                 }
-            }, 5000);
-        }).start());
+            }))).start();
+        });
         LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         glp.leftMargin = dp(8);
@@ -731,102 +715,145 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- mode flag
 
-    private String flagValue() {
-        if (!flagFile.exists()) return null;
-        try (FileInputStream in = new FileInputStream(flagFile)) {
-            byte[] buf = new byte[32];
-            int n = in.read(buf);
-            return n <= 0 ? null : new String(buf, 0, n, "UTF-8").trim();
+    private static String readSmallFile(File f) {
+        if (f == null || !f.exists()) return null;
+        try (FileInputStream in = new FileInputStream(f)) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[256];
+            int n;
+            while ((n = in.read(buf)) > 0 && baos.size() < 4096) {
+                baos.write(buf, 0, n);
+            }
+            String s = new String(baos.toByteArray(), StandardCharsets.UTF_8).trim();
+            return s.isEmpty() ? null : s;
         } catch (IOException e) {
-            log("!! 读取标志失败: " + e.getMessage());
             return null;
         }
     }
 
-    private void writeFlag(String value) {
-        // v5.7: primary = FUSE external path (fork FLAG_PRIMARY); fallback and
-        // legacy compatibility = DE copy (fork FLAG_LEGACY still reads it).
-        boolean extOk = false;
-        if (flagFileExt != null) {
-            try {
-                File tmp = new File(flagFileExt.getParentFile(), ".mode.tmp");
-                FileWriter w = new FileWriter(tmp);
-                w.write(value);
-                w.flush();
-                w.close();
-                if (!tmp.renameTo(flagFileExt)) {
-                    throw new IOException("rename 失败");
-                }
-                extOk = true;
-            } catch (IOException e) {
-                log("!! 外部标志写入失败（回退 DE）: " + e.getMessage());
-            }
+    private String flagValue() {
+        // 优先读 FUSE 外部路径（与 fork FLAG_PRIMARY 对齐），再回退 DE 路径（FLAG_LEGACY）
+        String extVal = readSmallFile(flagFileExt);
+        if ("root".equals(extVal) || "bank".equals(extVal)) {
+            return extVal;
         }
-        try {
-            File tmp = new File(flagFile.getParentFile(), ".mode.tmp");
-            FileWriter w = new FileWriter(tmp);
-            w.write(value);
-            w.flush();
-            w.close();
-            if (!tmp.renameTo(flagFile)) {
-                throw new IOException("rename 失败");
-            }
-            log("标志已写入: " + value + " — 下次重启生效" + (extOk ? "（外部+DE 双写）" : "（DE）"));
-            runOnUiThread(() -> showPostWriteDialog(value));
-        } catch (IOException e) {
-            if (!extOk) {
-                log("!! 写入标志失败: " + e.getMessage());
-            }
+        String deVal = readSmallFile(flagFile);
+        if ("root".equals(deVal) || "bank".equals(deVal)) {
+            return deVal;
         }
-        new Thread(this::refreshStatus).start();
+        return null;
     }
 
-    /**
-     * Atomic trigger write (same tmp+rename pattern as writeFlag); v5.7 fork
-     * only polls the FUSE external "cmd" (CMD_PRIMARY), so we write just that.
-     */
+    private boolean writeFlag(String value, boolean showDialog) {
+        boolean extOk = false;
+        boolean deOk = false;
+        synchronized (FLAG_IO_LOCK) {
+            if (flagFileExt != null) {
+                try {
+                    File tmp = new File(flagFileExt.getParentFile(), ".mode.tmp");
+                    try (FileWriter w = new FileWriter(tmp)) {
+                        w.write(value);
+                        w.flush();
+                    }
+                    if (!tmp.renameTo(flagFileExt)) {
+                        throw new IOException("rename 失败");
+                    }
+                    extOk = true;
+                } catch (IOException e) {
+                    log("!! 外部标志写入失败: " + e.getMessage());
+                }
+            }
+            try {
+                File tmp = new File(flagFile.getParentFile(), ".mode.tmp");
+                try (FileWriter w = new FileWriter(tmp)) {
+                    w.write(value);
+                    w.flush();
+                }
+                if (!tmp.renameTo(flagFile)) {
+                    throw new IOException("rename 失败");
+                }
+                deOk = true;
+            } catch (IOException e) {
+                log("!! DE 标志写入失败: " + e.getMessage());
+            }
+        }
+        boolean anyOk = extOk || deOk;
+        if (anyOk) {
+            String loc = (extOk && deOk) ? "外部+DE 双写" : (extOk ? "仅外部" : "仅 DE");
+            log("标志已写入: " + value + " — 下次重启生效（" + loc + "）");
+            if (showDialog) {
+                runOnUiThread(() -> showPostWriteDialog(value));
+            }
+        } else {
+            log("!! 外部与 DE 标志写入均失败");
+        }
+        new Thread(this::refreshStatus).start();
+        return anyOk;
+    }
+
     private boolean writeTriggerFile(String content) {
-        try {
-            File ext = getExternalFilesDir(null);
-            if (ext == null) {
-                log("!! 外部存储未就绪（FUSE 未挂载），cmd 无法写入");
+        synchronized (FLAG_IO_LOCK) {
+            try {
+                File ext = getExternalFilesDir(null);
+                if (ext == null) {
+                    return false;
+                }
+                File f = new File(ext, "cmd");
+                File tmp = new File(f.getParentFile(), ".cmd.tmp");
+                try (FileWriter w = new FileWriter(tmp)) {
+                    w.write(content);
+                    w.flush();
+                }
+                return tmp.renameTo(f);
+            } catch (IOException e) {
                 return false;
             }
-            File f = new File(ext, "cmd");
-            File tmp = new File(f.getParentFile(), ".cmd.tmp");
-            FileWriter w = new FileWriter(tmp);
-            w.write(content);
-            w.flush();
-            w.close();
-            if (!tmp.renameTo(f)) {
-                throw new IOException("rename 失败");
-            }
-            return true;
-        } catch (IOException e) {
-            log("!! 写入重启触发失败: " + e.getMessage());
-            return false;
         }
     }
 
     // ---------------------------------------------------------------- su I/O
 
     private synchronized String su(String cmd) {
+        Process p = null;
         try {
-            Process p = Runtime.getRuntime().exec("su");
+            p = Runtime.getRuntime().exec("su");
             OutputStream os = p.getOutputStream();
-            os.write((cmd + "\nexit\n").getBytes("UTF-8"));
+            os.write((cmd + "\nexit\n").getBytes(StandardCharsets.UTF_8));
             os.flush();
             os.close();
-            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = r.readLine()) != null) {
-                sb.append(line).append('\n');
+            final StringBuilder sb = new StringBuilder();
+            final Process proc = p;
+            Thread drainer = new Thread(() -> {
+                try (BufferedReader r = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = r.readLine()) != null) {
+                        if (sb.length() < 4096) {
+                            sb.append(line).append('\n');
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }, "BankMode-su-drain");
+            drainer.setDaemon(true);
+            drainer.start();
+            boolean finished = p.waitFor(10, TimeUnit.SECONDS);
+            if (!finished) {
+                p.destroyForcibly();
+                return null;
             }
-            r.close();
-            p.waitFor();
+            try {
+                drainer.join(500);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
             return sb.toString();
         } catch (Throwable t) {
+            if (p != null) {
+                try {
+                    p.destroyForcibly();
+                } catch (Throwable ignored) {
+                }
+            }
             return null;
         }
     }
@@ -915,40 +942,5 @@ public class MainActivity extends Activity {
             g.setStroke(dp(2), stroke);
         }
         b.setBackground(g);
-    }
-
-    private LinearLayout kvRow(TextView k, TextView v) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams klp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        row.addView(k, klp);
-        v.setGravity(Gravity.END);
-        row.addView(v);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(6);
-        row.setLayoutParams(lp);
-        return row;
-    }
-
-    private TextView chip(String s) {
-        TextView t = text(s, 11, MUTED, false);
-        t.setTypeface(Typeface.MONOSPACE);
-        t.setPadding(dp(12), dp(8), dp(12), dp(8));
-        t.setBackground(rounded(INSET, 0, 10));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(4);
-        t.setLayoutParams(lp);
-        return t;
-    }
-
-    private StateListDrawable buttonBg() {
-        StateListDrawable sd = new StateListDrawable();
-        sd.addState(new int[]{-android.R.attr.state_enabled}, rounded(0xFF2A3140, 0, 16));
-        sd.addState(new int[]{android.R.attr.state_pressed}, rounded(0xFF3B75E0, 0, 16));
-        sd.addState(new int[]{}, rounded(ACCENT, 0, 16));
-        return sd;
     }
 }

@@ -184,14 +184,14 @@ index 0000000..15c6baa
 +// `allow { appdomain ... } fuse:file create_file_perms` (app.te:145-146), and
 +// DAC is the app's own external dir (Android/data/<pkg>/files).
 +// Direct text "root" or "bank".
-+const FLAG_PRIMARY: &str = "/data/media/0/Android/data/com.local.bankmode/files/mode";
-+const FLAG_LEGACY: &str = "/data/user_de/0/com.local.bankmode/files/mode";
++const FLAG_PRIMARY: &str = "/data/media/0/Android/data/com.ooxxcc.bankmode/files/mode";
++const FLAG_LEGACY: &str = "/data/user_de/0/com.ooxxcc.bankmode/files/mode";
 +
 +// Companion-app reboot trigger: same directory as FLAG_PRIMARY (identical
 +// access path, zero new permission surface). The resident dm-late poller
 +// consumes "reboot" and removes the file before invoking the reboot syscall,
 +// so a dropped reboot can never re-trigger on the next boot.
-+const CMD_PRIMARY: &str = "/data/media/0/Android/data/com.local.bankmode/files/cmd";
++const CMD_PRIMARY: &str = "/data/media/0/Android/data/com.ooxxcc.bankmode/files/cmd";
 +const CMD_POLL_INTERVAL: Duration = Duration::from_secs(3);
 +
 +// Per-boot decision marker (tmpfs /dev, root-only). Read back by the late

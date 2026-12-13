@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the BankMode companion switcher APK (com.local.bankmode).
+# Build the BankMode companion switcher APK (com.ooxxcc.bankmode).
 # Toolchain: javac + AOSP prebuilts (android.jar, zipalign, d8)
 # + Android build-tools (aapt2, apksigner).
 set -euo pipefail

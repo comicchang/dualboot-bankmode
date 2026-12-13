@@ -26,8 +26,11 @@ echo "== apply fork patch (idempotent)"
 if git -C "$MAGISK" apply --check "$PATCH" 2>/dev/null; then
     git -C "$MAGISK" apply "$PATCH"
     echo "   applied"
+elif git -C "$MAGISK" apply --reverse --check "$PATCH" 2>/dev/null; then
+    echo "   already cleanly applied"
 else
-    echo "   already applied (or conflicts) - continuing"
+    echo "ERROR: fork patch neither applies cleanly nor matches an already-applied state (conflict or partial tree)."
+    exit 1
 fi
 
 # Fork sanity: bankmode module must exist
@@ -43,7 +46,6 @@ else
 fi
 
 echo "== build magiskinit + preload (arm64-v8a, release)"
-export ANDROID_HOME="$MAGISK/sdk"
 # ndk-build internally runs `rm -f` on not-yet-existing files; the workstation
 # rm->trash hook fails those. Our shim keeps trash semantics for existing
 # files and restores rm -f semantics for the build tree only.
