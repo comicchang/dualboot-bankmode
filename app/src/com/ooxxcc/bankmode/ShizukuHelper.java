@@ -1,4 +1,4 @@
-package com.local.bankmode;
+package com.ooxxcc.bankmode;
 
 import android.content.ContentProviderClient;
 import android.content.Context;
@@ -11,11 +11,7 @@ import android.os.Parcelable;
 import android.os.RemoteException;
 import android.os.SystemClock;
 
-import java.io.FileDescriptor;
-import java.io.FileInputStream;
 import java.io.InputStream;
-import java.lang.reflect.Constructor;
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
 import moe.shizuku.api.BinderContainer;
@@ -435,6 +431,7 @@ final class ShizukuHelper {
     private static void drain(IBinder remoteProcess) throws Throwable {
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();
+        android.os.ParcelFileDescriptor pfd = null;
         InputStream in = null;
         try {
             data.writeInterfaceToken(SVC_REMOTE_PROCESS);
@@ -443,8 +440,12 @@ final class ShizukuHelper {
             if (reply.readInt() == 0) {
                 return; // server had no stream
             }
-            Object pfd = unmarshalPfd(reply);
-            in = openInputStream(pfd);
+            pfd = reply.readFileDescriptor();
+            if (pfd == null) {
+                return;
+            }
+            in = new android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd);
+            pfd = null; // owned by AutoCloseInputStream
             byte[] buf = new byte[1024];
             while (in.read(buf) >= 0) {
                 // discard output; just keep the pipe moving
@@ -453,6 +454,12 @@ final class ShizukuHelper {
             if (in != null) {
                 try {
                     in.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            if (pfd != null) {
+                try {
+                    pfd.close();
                 } catch (Throwable ignored) {
                 }
             }
@@ -472,27 +479,5 @@ final class ShizukuHelper {
                 dest.writeString(s);
             }
         }
-    }
-
-    /**
-     * The reply holds a ParcelFileDescriptor written as a typed object
-     * (int marker + raw fd). Rebuild it through reflection so no hidden API
-     * surface needs to be referenced directly.
-     */
-    private static Object unmarshalPfd(Parcel reply) throws Exception {
-        Class<?> pfdClass = Class.forName("android.os.ParcelFileDescriptor");
-        Constructor<?> ctor = pfdClass.getDeclaredConstructor(FileDescriptor.class);
-        ctor.setAccessible(true);
-        Field fdField = FileDescriptor.class.getDeclaredField("descriptor");
-        fdField.setAccessible(true);
-        FileDescriptor fd = new FileDescriptor();
-        fdField.set(fd, reply.readFileDescriptor());
-        return ctor.newInstance(fd);
-    }
-
-    private static InputStream openInputStream(Object pfd) throws Exception {
-        Method m = pfd.getClass().getDeclaredMethod("getFileDescriptor");
-        m.setAccessible(true);
-        return new FileInputStream((FileDescriptor) m.invoke(pfd));
     }
 }

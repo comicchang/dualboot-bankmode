@@ -26,8 +26,8 @@ adb shell 'getprop sys.boot_completed; ps -A | grep -ci magiskd; grep -ci magisk
 ### 2b. root 模式（核心验收——netd 稳定性）
 ```bash
 # 写 root 标志（app 一键 或 adb）：
-adb shell am force-stop com.local.bankmode
-adb shell 'am start -n com.local.bankmode/.MainActivity --es flag root'
+adb shell am force-stop com.ooxxcc.bankmode
+adb shell 'am start -n com.ooxxcc.bankmode/.MainActivity --es flag root'
 adb reboot
 # 开机后（约 100s）：
 adb shell 'getprop sys.boot_completed; pidof netd; pidof system_server'
@@ -52,7 +52,7 @@ BankMode app → 任意切换按钮 → 弹窗 [立即重启] → 观察 3 秒�
 |---|---|
 | 卡开机/系统病态 | 长按电源 10 秒 → 电源+音量上 进 fastboot → 刷 `stock_init_boot.img`（70daeab5，位于 <TEMP_DIR>/） |
 | root 态异常但 bank 正常 | app/adb 写 `flag=bank` 重启回 bank |
-| adb 救急 | `adb shell su -c "printf bank > /data/user_de/0/com.local.bankmode/files/mode"` + `adb reboot` |
+| adb 救急 | `adb shell su -c "printf bank > /data/user_de/0/com.ooxxcc.bankmode/files/mode"` + `adb reboot` |
 
 ## 4. 镜像对照表（均在 <TEMP_DIR>/ 与 out/）
 | 文件 | sha256 前缀 | 说明 |

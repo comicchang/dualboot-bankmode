@@ -625,7 +625,7 @@ policy hash again byte-matched host `sha256sum`, decision file 0700.
 
 The decider no longer exits after the decision: both branches end in
 `reboot_trigger_loop()` — a sleeping init-domain poller (3 s interval) that
-consumes `/data/user_de/0/com.local.bankmode/files/cmd` (same DE directory
+consumes `/data/user_de/0/com.ooxxcc.bankmode/files/cmd` (same DE directory
 as the mode flag → identical access path, zero new permission surface).
 
 * Content `"reboot"` → the file is **removed first**, then
@@ -758,7 +758,7 @@ Bank boot with the app installed: the resident init-domain poller
 
 ```
 avc: denied { search } scontext=u:r:init:s0 tcontext=u:object_r:app_data_file:s0
-     tclass=dir name="com.local.bankmode"
+     tclass=dir name="com.ooxxcc.bankmode"
 ```
 
 every 3 s (permissive=0). The runtime `cmd` channel is dead. The mode flag
@@ -787,7 +787,7 @@ stock-policy-legal with **zero rules added**.
 ## Fix: move the runtime channel to FUSE external storage (media_rw_data_file)
 
 `FLAG_PRIMARY` / `CMD_PRIMARY` are now
-`/data/media/0/Android/data/com.local.bankmode/files/{mode,cmd}` — the app's
+`/data/media/0/Android/data/com.ooxxcc.bankmode/files/{mode,cmd}` — the app's
 **external files dir** (`context.getExternalFilesDir(null)`, direct file
 I/O, no Storage Permission needed for its own dir).
 
@@ -857,16 +857,16 @@ Host verification:
 - `build.sh` exit 0 (ONDK r30.1); `repack.sh` exit 0 with
   `[AUDIT] cpio field audit PASS` (all 13 newc header fields round-trip).
 - qemu-aarch64 run of the shipped binary as argv0 `bankmode`:
-  `--consume-cmd` with a seeded `/data/media/0/Android/data/com.local.bankmode/files/cmd`
+  `--consume-cmd` with a seeded `/data/media/0/Android/data/com.ooxxcc.bankmode/files/cmd`
   → openat(read) OK, `unlinkat` OK (writable parent), exit 0, file gone;
   with no file → exit 1. Strace: `openat(...cmd, O_RDONLY|O_CLOEXEC) = 3`,
   `unlinkat(...cmd, 0) = 0`.
 - Both primary paths byte-present in the shipped binary (strings).
 
 Device acceptance (orchestrator, after flash):
-1. Bank boot with app installed: `dmesg | grep -c 'denied.*app_data_file.*com.local.bankmode'` → only
+1. Bank boot with app installed: `dmesg | grep -c 'denied.*app_data_file.*com.ooxxcc.bankmode'` → only
    early-window entries (if any); no 3 s repeating denial stream.
-2. `ls -Z /data/media/0/Android/data/com.local.bankmode/files/` →
+2. `ls -Z /data/media/0/Android/data/com.ooxxcc.bankmode/files/` →
    `u:object_r:media_rw_data_file:s0` on `mode`/`cmd`.
 3. Write `cmd`="reboot" from the app (or adb shell into the FUSE view) →
    device reboots within ~3 s, `DualDiag: reboot_trigger=rebooting` in kmsg.

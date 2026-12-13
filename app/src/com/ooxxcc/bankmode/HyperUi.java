@@ -1,4 +1,4 @@
-package com.local.bankmode;
+package com.ooxxcc.bankmode;
 
 import android.app.Activity;
 import android.content.Context;

@@ -42,7 +42,7 @@ kernel
    late-fs: mount_all --late → /data + fscrypt DE keys → vold ready
                            │
                  `bankmode` service (oneshot, u:r:init:s0, permissive window):
-                      ├─ poll /data/user_de/0/com.local.bankmode/files/mode (≤55 s)
+                      ├─ poll /data/user_de/0/com.ooxxcc.bankmode/files/mode (≤55 s)
                       ├─ flag=="root": SePolicy(/sys/fs/selinux/policy)
                       │    → magisk_rules() (+ /data/adb/magisk/sepolicy.rule)
                       │    → write /sys/fs/selinux/load   (live reload, permissive)
@@ -286,7 +286,7 @@ Final artifacts (this host):
 out/arm64-v8a/magiskinit  sha256 f7f3e04dda55c011c79913c3a48aa09cea9a34039c68d1a9a44bcbb8a70e18ce  (319560 B, static aarch64)
 out/arm64-v8a/init-ld     sha256 189d70837e95ed260d3370ed78fe54e02001a48de4ab7f509e7c9e6ea20687d8  (5032 B, aarch64 Android shared)
 ```
-Verified in the fork binary: `/data/user_de/0/com.local.bankmode/files/mode`,
+Verified in the fork binary: `/data/user_de/0/com.ooxxcc.bankmode/files/mode`,
 `/dev/.bankmode`, `bankmode` rc strings present; `init-ld` exports exactly
 `security_setenforce` and no `security_load_policy`.
 
@@ -298,7 +298,7 @@ Verified in the fork binary: `/data/user_de/0/com.local.bankmode/files/mode`,
 - `versionCode=31100` follows Magisk's major*1000+minor*100 scheme [INFERENCE:
   exact v31.1 code; non-critical — the forked init performs no daemon handshake
   in the revised architecture, the daemon is the official binary].
-- The companion app (`com.local.bankmode`) must be `directBootAware` and write
+- The companion app (`com.ooxxcc.bankmode`) must be `directBootAware` and write
   the plain-text flag (`"root"`/`"bank"`) to its own DE files dir; recommended
   write pattern: temp file + `rename` for atomicity.
 - Both profile switches after the one-time flash are: app writes flag + reboot.

@@ -250,9 +250,9 @@ def main():
     is_magisk_input = ".backup/.magisk" in names
     print(f"input mode: {'magisk-patched (dry run)' if is_magisk_input else 'stock'}")
 
-    fork_entry = Entry("init", 0o100750, 0, 0, 1, 0, new_init)
     replaced_init = False
     replaced_ld = False
+    added_names = set()
 
     if is_magisk_input:
         for e in entries:
@@ -281,25 +281,28 @@ def main():
         entries.append(Entry(".backup/.rmlist", 0o100000, 0, 0, 1, 0, RMLIST))
         entries.append(Entry("overlay.d", 0o040750, 0, 0, 1, 0, b""))
         entries.append(Entry("overlay.d/sbin", 0o040750, 0, 0, 1, 0, b""))
+        added_names.update({".backup", ".backup/init.xz", ".backup/.magisk", ".backup/.rmlist",
+                            "overlay.d", "overlay.d/sbin"})
         if args.init_ld:
             entries.append(Entry("overlay.d/sbin/init-ld.xz", 0o100644, 0, 0, 1, 0,
                                  lzma.compress(Path(args.init_ld).read_bytes(), format=lzma.FORMAT_XZ,
                                                check=lzma.CHECK_CRC32)))
+            added_names.add("overlay.d/sbin/init-ld.xz")
             replaced_ld = True
-        if args.reference_magisk_img:
-            ref = Path(args.reference_magisk_img).read_bytes()
-            rhdr, rrsize, _ = parse_header_v4(ref)
-            rdref = tmp / "ref.lz4"
-            rdref.write_bytes(ref[rhdr:rhdr + rrsize])
-            subprocess.run(["lz4", "-d", "-f", str(rdref), str(tmp / "ref.cpio")], check=True,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            ref_entries, _ = cpio_parse((tmp / "ref.cpio").read_bytes())
-            magisk_xz = next((e for e in ref_entries if e.name == "overlay.d/sbin/magisk.xz"), None)
-            if magisk_xz is None:
-                die("reference image has no overlay.d/sbin/magisk.xz")
-            entries.append(Entry("overlay.d/sbin/magisk.xz", magisk_xz.mode, 0, 0, 1, 0, magisk_xz.data))
-        else:
-            print("[WARN] stock input without --reference-magisk-img: root mode will lack the magisk daemon")
+        if not args.reference_magisk_img:
+            die("stock input requires --reference-magisk-img to provide overlay.d/sbin/magisk.xz")
+        ref = Path(args.reference_magisk_img).read_bytes()
+        rhdr, rrsize, _ = parse_header_v4(ref)
+        rdref = tmp / "ref.lz4"
+        rdref.write_bytes(ref[rhdr:rhdr + rrsize])
+        subprocess.run(["lz4", "-d", "-f", str(rdref), str(tmp / "ref.cpio")], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ref_entries, _ = cpio_parse((tmp / "ref.cpio").read_bytes())
+        magisk_xz = next((e for e in ref_entries if e.name == "overlay.d/sbin/magisk.xz"), None)
+        if magisk_xz is None:
+            die("reference image has no overlay.d/sbin/magisk.xz")
+        entries.append(Entry("overlay.d/sbin/magisk.xz", magisk_xz.mode, 0, 0, 1, 0, magisk_xz.data))
+        added_names.add("overlay.d/sbin/magisk.xz")
         # fork binary becomes init (keep stock position in list)
         stock_init.mode, stock_init.uid, stock_init.gid, stock_init.nlink, stock_init.mtime, stock_init.data = \
             0o100750, 0, 0, 1, 0, new_init
@@ -352,13 +355,11 @@ def main():
 
     # post-build audit: every preserved cpio entry must round-trip all header
     # fields (the v1 image shipped with zeroed rdev on /dev nodes)
-    expected_added = {".backup", ".backup/init.xz", ".backup/.magisk", ".backup/.rmlist",
-                      "overlay.d", "overlay.d/sbin", "overlay.d/sbin/init-ld.xz",
-                      "overlay.d/sbin/magisk.xz"}
+    expected_added = added_names
     data_ok = {"init"}
     if is_magisk_input:
         expected_added = set()
-        data_ok = {"init", "overlay.d/sbin/init-ld.xz"}
+        data_ok = {"init", "overlay.d/sbin/init-ld.xz"} if replaced_ld else {"init"}
     audit(cpio_parse((tmp / "ramdisk.cpio").read_bytes())[0],
           Path(args.out), hdr_size, len(new_rd), expected_added, data_ok)
 

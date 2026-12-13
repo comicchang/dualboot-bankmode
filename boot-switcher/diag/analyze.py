@@ -25,11 +25,11 @@ def parse_header(b):
     return f
 
 def decode_os_version(v):
-    a = (v >> 25) & 0x7F; b_ = (v >> 18) & 0x3FF; c = (v >> 11) & 0xF
+    a = (v >> 25) & 0x7F; b_ = (v >> 18) & 0x7F; c = (v >> 11) & 0x7F
     return f"{a}.{b_}.{c}"
 
 def decode_os_patch(v):
-    y = (v >> 4) & 0x7FF; m = v & 0xF
+    y = (v >> 4) & 0x7F; m = v & 0xF
     return f"{2000+y}-{m:02d}"
 
 def parse_avb_footer(img):
@@ -76,57 +76,62 @@ def modestr(mode):
 
 def sha(b): return hashlib.sha256(b).hexdigest()[:16]
 
-result = {}
-for tag, path in IMGS.items():
-    img = open(path, "rb").read()
-    h = parse_header(img)
-    hdr_end = 4096  # page size for v4
-    rdblob_off = hdr_end
-    rdblob = img[rdblob_off : rdblob_off + h["ramdisk_size"]]
-    footer = parse_avb_footer(img)
-    print(f"===== {tag}: {path}")
-    print(f"  file size          : {len(img)} (0x{len(img):x})")
-    print(f"  header_version     : {h['header_version']}  header_size={h['header_size']}")
-    print(f"  kernel_size        : {h['kernel_size']}")
-    print(f"  ramdisk_size       : {h['ramdisk_size']} (0x{h['ramdisk_size']:x})")
-    print(f"  os_version         : raw=0x{h['os_version']:08x} -> os {decode_os_version(h['os_version'])} patch {decode_os_patch(h['os_version'])}")
-    print(f"  cmdline            : {h['cmdline']!r}")
-    print(f"  reserved           : {' '.join(f'{x:08x}' for x in h['reserved4'])}")
-    print(f"  boot_signature_size: {h.get('boot_signature_size')}")
-    print(f"  ramdisk lz4 magic  : {rdblob[0:4].hex()} ({'lz4-legacy' if rdblob[0:4]==bytes([2,0x21,0x4c,0x18]) else 'lz4-new' if rdblob[0:4]==bytes([4,0x22,0x4d,0x18]) else 'OTHER'})")
-    print(f"  ramdisk sha256[:16]: {sha(rdblob)}")
-    print(f"  AVB footer         : {footer}")
-    if footer.get("magic") == "AVBf":
-        vo = footer["vbmeta_offset"]
-        vm = img[vo:vo+4]
-        print(f"  vbmeta magic @0x{vo:x}: {vm}  (AVB0={'OK' if vm==b'AVB0' else 'BAD'})")
-    # decompress ramdisk
-    with open(f"rd_{tag}.lz4", "wb") as f: f.write(rdblob)
-    p = subprocess.run(["lz4", "-d", "-f", f"rd_{tag}.lz4", f"rd_{tag}.cpio"], capture_output=True, text=True)
-    if p.returncode != 0:
-        print(f"  LZ4 DECOMPRESS FAILED: {p.stderr}")
-        continue
-    cpio = open(f"rd_{tag}.cpio", "rb").read()
-    print(f"  decompressed cpio  : {len(cpio)} bytes  sha256[:16]={sha(cpio)}")
-    ents = cpio_entries(cpio)
-    print(f"  cpio entries       : {len(ents)} (incl TRAILER)")
-    with open(f"entries_{tag}.txt", "w") as f:
-        for i, e in enumerate(ents):
-            f.write(f"{i:03d} off=0x{e['hdr_off']:06x} ino={e['ino']:#x} {modestr(e['mode']).split()[1]:>5} {modestr(e['mode']).split()[0]:<5} uid={e['uid']} gid={e['gid']} nlink={e['nlink']} size={e['size']:<9} rdev={e['rdev']:<7} {e['name']}  [data_sha={sha(e['data']) if e['size']<10_000_000 else 'big'}]\n")
-    result[tag] = (h, footer, ents)
+def main():
+    result = {}
+    for tag, path in IMGS.items():
+        img = open(path, "rb").read()
+        h = parse_header(img)
+        hdr_end = 4096  # page size for v4
+        rdblob_off = hdr_end
+        rdblob = img[rdblob_off : rdblob_off + h["ramdisk_size"]]
+        footer = parse_avb_footer(img)
+        print(f"===== {tag}: {path}")
+        print(f"  file size          : {len(img)} (0x{len(img):x})")
+        print(f"  header_version     : {h['header_version']}  header_size={h['header_size']}")
+        print(f"  kernel_size        : {h['kernel_size']}")
+        print(f"  ramdisk_size       : {h['ramdisk_size']} (0x{h['ramdisk_size']:x})")
+        print(f"  os_version         : raw=0x{h['os_version']:08x} -> os {decode_os_version(h['os_version'])} patch {decode_os_patch(h['os_version'])}")
+        print(f"  cmdline            : {h['cmdline']!r}")
+        print(f"  reserved           : {' '.join(f'{x:08x}' for x in h['reserved4'])}")
+        print(f"  boot_signature_size: {h.get('boot_signature_size')}")
+        print(f"  ramdisk lz4 magic  : {rdblob[0:4].hex()} ({'lz4-legacy' if rdblob[0:4]==bytes([2,0x21,0x4c,0x18]) else 'lz4-new' if rdblob[0:4]==bytes([4,0x22,0x4d,0x18]) else 'OTHER'})")
+        print(f"  ramdisk sha256[:16]: {sha(rdblob)}")
+        print(f"  AVB footer         : {footer}")
+        if footer.get("magic") == "AVBf":
+            vo = footer["vbmeta_offset"]
+            vm = img[vo:vo+4]
+            print(f"  vbmeta magic @0x{vo:x}: {vm}  (AVB0={'OK' if vm==b'AVB0' else 'BAD'})")
+        # decompress ramdisk
+        with open(f"rd_{tag}.lz4", "wb") as f: f.write(rdblob)
+        p = subprocess.run(["lz4", "-d", "-f", f"rd_{tag}.lz4", f"rd_{tag}.cpio"], capture_output=True, text=True)
+        if p.returncode != 0:
+            print(f"  LZ4 DECOMPRESS FAILED: {p.stderr}")
+            continue
+        cpio = open(f"rd_{tag}.cpio", "rb").read()
+        print(f"  decompressed cpio  : {len(cpio)} bytes  sha256[:16]={sha(cpio)}")
+        ents = cpio_entries(cpio)
+        print(f"  cpio entries       : {len(ents)} (incl TRAILER)")
+        with open(f"entries_{tag}.txt", "w") as f:
+            for i, e in enumerate(ents):
+                f.write(f"{i:03d} off=0x{e['hdr_off']:06x} ino={e['ino']:#x} {modestr(e['mode']).split()[1]:>5} {modestr(e['mode']).split()[0]:<5} uid={e['uid']} gid={e['gid']} nlink={e['nlink']} size={e['size']:<9} rdev={e['rdev']:<7} {e['name']}  [data_sha={sha(e['data']) if e['size']<10_000_000 else 'big'}]\n")
+        result[tag] = (h, footer, ents)
 
-print("\n===== header field diffs")
-base = result["stock"][0]
-for tag in ("magisk", "dual"):
-    h = result[tag][0]
-    diffs = {k: (base[k], h[k]) for k in ("header_version","kernel_size","ramdisk_size","os_version","os_patch_level","boot_signature_size") if base.get(k) != h.get(k)}
-    print(f"  {tag} vs stock: {diffs if diffs else 'identical (in compared fields)'}")
+    print("\n===== header field diffs")
+    base = result["stock"][0]
+    for tag in ("magisk", "dual"):
+        h = result[tag][0]
+        diffs = {k: (base[k], h[k]) for k in ("header_version","kernel_size","ramdisk_size","os_version","os_patch_level","boot_signature_size") if base.get(k) != h.get(k)}
+        print(f"  {tag} vs stock: {diffs if diffs else 'identical (in compared fields)'}")
 
-print("\n===== tail 128 bytes hexdump (each image)")
-for tag, path in IMGS.items():
-    img = open(path, "rb").read()
-    print(f"-- {tag} (len {len(img)})")
-    tail = img[-128:]
-    for i in range(0, 128, 16):
-        row = tail[i:i+16]
-        print(f"   {len(img)-128+i:08x}  {row.hex(' ')}  {''.join(chr(c) if 32<=c<127 else '.' for c in row)}")
+    print("\n===== tail 128 bytes hexdump (each image)")
+    for tag, path in IMGS.items():
+        img = open(path, "rb").read()
+        print(f"-- {tag} (len {len(img)})")
+        tail = img[-128:]
+        for i in range(0, 128, 16):
+            row = tail[i:i+16]
+            print(f"   {len(img)-128+i:08x}  {row.hex(' ')}  {''.join(chr(c) if 32<=c<127 else '.' for c in row)}")
+
+
+if __name__ == "__main__":
+    main()
