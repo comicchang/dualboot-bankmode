@@ -29,12 +29,6 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-import com.ooxxcc.evaui.EvaTelemetryViews.AlertPlateView;
-import com.ooxxcc.evaui.EvaTelemetryViews.MagiTriadView;
-import com.ooxxcc.evaui.EvaTelemetryViews.SevenSegmentView;
-import com.ooxxcc.evaui.EvaTelemetryViews.TerminalLogView;
-import com.ooxxcc.evaui.EvaUi;
-
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -45,6 +39,8 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
+
+import com.ooxxcc.evaui.EvaUi;
 
 /**
  * BankMode — DualInit 双态启动伴侣控制应用（工作模式 Root ↔ 银行模式纯净原厂态）。
@@ -94,10 +90,7 @@ public class MainActivity extends Activity {
     private View modeDot;
     private TextView summaryLine;
     private TextView rowBoot, rowBootVal, bootChip, queueBanner;
-    private TerminalLogView logView;
-    private MagiTriadView triadView;
-    private SevenSegmentView slotSeg;
-    private AlertPlateView modePlate;
+    private TextView logView;
     private Button flagRootBtn, flagBankBtn;
     private Dialog postWriteDialog;
     private String lastStatusLog;
@@ -259,32 +252,6 @@ public class MainActivity extends Activity {
 
         pad.addView(statusCard, cardLp());
 
-        // ------------------------------------------------ MAGI-07 安全三检面板
-        LinearLayout triadCard = card();
-        triadCard.addView(eyebrow("MAGI-07 启动前安全三检", AMBER));
-        modePlate = ui.alertPlate("EMERGENCY // DUALBOOT ISOLATION", true);
-        modePlate.setPlateSubtitle("BANK MODE = ZERO ROOT · ZERO PATCH // 银行态隔离");
-        triadCard.addView(modePlate, cardLp());
-
-        triadView = ui.magiTriad(
-                new String[]{"ROOT.SU", "BOOTCTL", "SLOT.SYNC"},
-                new int[]{MagiTriadView.STATE_OFFLINE, MagiTriadView.STATE_OFFLINE, MagiTriadView.STATE_OFFLINE},
-                "CHECK");
-        triadCard.addView(triadView, cardLp());
-
-        LinearLayout slotRow = new LinearLayout(this);
-        slotRow.setOrientation(LinearLayout.HORIZONTAL);
-        slotRow.setGravity(Gravity.CENTER_VERTICAL);
-        slotRow.setPadding(dp(6), dp(6), dp(6), dp(4));
-        slotRow.addView(text("ACTIVE SLOT // 当前槽位", 9.5f, MUTED, true),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        slotSeg = ui.sevenSegment(1, "A");
-        slotSeg.setColor(GREEN);
-        slotRow.addView(slotSeg, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        triadCard.addView(slotRow);
-        pad.addView(triadCard, cardLp());
-
         // ------------------------------------------------ dual-mode flag card (primary)
         LinearLayout dualCard = card();
         dualCard.addView(eyebrow("双态镜像切换", ACCENT));
@@ -374,12 +341,17 @@ public class MainActivity extends Activity {
         // ------------------------------------------------ log card
         LinearLayout logCard = card();
         logCard.addView(eyebrow("运行日志", MUTED));
-        logView = ui.terminalLog(9);
-        logView.setLines(new java.util.ArrayList<>(java.util.Collections.singletonList("// 等待初始化…")));
-        LinearLayout.LayoutParams logLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(96));
-        logLp.topMargin = dp(8);
-        logCard.addView(logView, logLp);
+        logView = text("", 11, TEXT, false);
+        logView.setTypeface(Typeface.MONOSPACE);
+        logView.setPadding(dp(12), dp(10), dp(12), dp(10));
+        ScrollView logScroll = new ScrollView(this);
+        logScroll.addView(logView, new ScrollView.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        logScroll.setBackground(rounded(INSET, STROKE, 10));
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(78));
+        llp.topMargin = dp(8);
+        logCard.addView(logScroll, llp);
         pad.addView(logCard, cardLp());
 
         ScrollView scroll = new ScrollView(this);
@@ -768,33 +740,6 @@ public class MainActivity extends Activity {
             }
             applyFlagBtnEmphasis(flagRootBtn, nextIsRoot, ACCENT, 0xFF3B6FE0, ACCENT);
             applyFlagBtnEmphasis(flagBankBtn, !nextIsRoot, AMBER, 0xFFF59E0B, AMBER);
-
-            // MAGI-07 安全三检面板联动
-            if (triadView != null) {
-                triadView.setNode(0, "ROOT.SU", hasRoot
-                        ? MagiTriadView.STATE_ONLINE
-                        : (suPresent ? MagiTriadView.STATE_DEGRADED : MagiTriadView.STATE_OFFLINE));
-                triadView.setNode(1, "BOOTCTL", (hasRoot || suPresent)
-                        ? MagiTriadView.STATE_ONLINE : MagiTriadView.STATE_DEGRADED);
-                triadView.setNode(2, "SLOT.SYNC", slotTrim.isEmpty()
-                        ? MagiTriadView.STATE_DEGRADED : MagiTriadView.STATE_ONLINE);
-                triadView.setConsensus(hasRoot ? "ROOT" : "CLEAN");
-                if (slotSeg != null) {
-                    char slotChar = 'A';
-                    if (slotTrim.contains("_b")) slotChar = 'B';
-                    else if (slotTrim.contains("_a")) slotChar = 'A';
-                    slotSeg.setValue(String.valueOf(slotChar));
-                }
-            }
-            if (modePlate != null) {
-                if (hasRoot || suPresent) {
-                    modePlate.setPlateTitle("DUALBOOT ACTIVE // 双态已启用");
-                    modePlate.setPlateSubtitle("ROOT MODE · WRITE FLAG ONLY // 工作态可写标志");
-                } else {
-                    modePlate.setPlateTitle("EMERGENCY // DUALBOOT ISOLATION");
-                    modePlate.setPlateSubtitle("BANK MODE = ZERO ROOT · ZERO PATCH // 银行态隔离");
-                }
-            }
         });
 
         String statusLine = hasRoot
@@ -952,7 +897,7 @@ public class MainActivity extends Activity {
     }
 
     private void log(String s) {
-        runOnUiThread(() -> logView.append(s.replace("\n", " ")));
+        runOnUiThread(() -> logView.append(s + "\n"));
     }
 
     // ---------------------------------------------------------------- UI kit
