@@ -1,7 +1,6 @@
 package com.ooxxcc.bankmode;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.Context;
 import android.content.Intent;
@@ -10,7 +9,9 @@ import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.style.ImageSpan;
@@ -19,6 +20,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.Button;
@@ -67,7 +69,7 @@ public class MainActivity extends Activity {
      */
     private File autoBankFile;
 
-    private HyperUi ui;
+    private EvaUi ui;
     // runtime palette (bound from HyperUi light/dark/system theme)
     private int BG;
     private int CARD;
@@ -95,18 +97,18 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        ui = HyperUi.of(this);
+        ui = EvaUi.of(this);
         BG = ui.bg;
         CARD = ui.card;
         INSET = ui.surface;
-        STROKE = ui.divider;
+        STROKE = ui.border;
         TEXT = ui.text;
         MUTED = ui.muted;
         ACCENT = ui.accent;
         GREEN = ui.green;
-        AMBER = ui.amber;
+        AMBER = ui.yellow;
         RED = ui.red;
-        BLUE = ui.accent;
+        BLUE = ui.blue;
         ui.applyWindow(this);
 
         Context dp = createDeviceProtectedStorageContext();
@@ -116,43 +118,72 @@ public class MainActivity extends Activity {
         File ext = getExternalFilesDir(null);
         flagFileExt = ext == null ? null : new File(ext, "mode");
 
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
+        outer.setBackgroundColor(BG);
+        outer.setFitsSystemWindows(true);
+        outer.addView(ui.hazardBar(5));
+
         LinearLayout pad = new LinearLayout(this);
         pad.setOrientation(LinearLayout.VERTICAL);
-        pad.setPadding(dp(20), dp(16), dp(20), dp(16));
+        pad.setPadding(dp(14), dp(12), dp(14), dp(24));
         pad.setBackgroundColor(BG);
 
-        // ------------------------------------------------ header
+        // ------------------------------------------------ MAGI masthead
+        LinearLayout telemetryRow = new LinearLayout(this);
+        telemetryRow.setOrientation(LinearLayout.HORIZONTAL);
+        telemetryRow.setGravity(Gravity.CENTER_VERTICAL);
+        telemetryRow.addView(ui.mono("MAGI-07 // DUAL.BOOT", 10f, ACCENT, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView themeBtn = ui.chip(EvaUi.themeModeLabel(this), INSET, TEXT, ui.borderBright);
+        themeBtn.setOnClickListener(v -> {
+            EvaUi.cycleThemeMode(this);
+            recreate();
+        });
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.rightMargin = dp(6);
+        telemetryRow.addView(themeBtn, tlp);
+
+        TextView refresh = ui.chip("SYNC", ui.accentSoft, ACCENT, ACCENT);
+        refresh.setOnClickListener(v -> new Thread(this::refreshStatus).start());
+        telemetryRow.addView(refresh);
+        pad.addView(telemetryRow, ui.lpMatchWrap(0, 10));
+
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
+        View rail = new View(this);
+        rail.setBackgroundColor(ACCENT);
+        LinearLayout.LayoutParams railLp = new LinearLayout.LayoutParams(dp(3), dp(36));
+        railLp.rightMargin = dp(10);
+        header.addView(rail, railLp);
 
         LinearLayout hText = new LinearLayout(this);
         hText.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         hText.setLayoutParams(hlp);
-        TextView title = text("BankMode", 26, TEXT, true);
-        title.setLetterSpacing(0.02f);
-        TextView sub = text("双态启动切换 · DualInit 伴侣应用", 12, MUTED, false);
+        TextView title = ui.text("BANKMODE", 23, TEXT, true);
+        if (Build.VERSION.SDK_INT >= 21) title.setLetterSpacing(0.08f);
+        TextView sub = ui.mono("NERV DUAL-INIT CONTROLLER // 工作态 Root ↔ 银行纯净态", 10f, MUTED, false);
         sub.setPadding(0, dp(2), 0, 0);
         hText.addView(title);
         hText.addView(sub);
         header.addView(hText);
+        pad.addView(header, ui.lpMatchWrap(0, 10));
 
-        TextView themeBtn = ui.pill("主题：" + HyperUi.themeModeLabel(this), INSET, TEXT);
-        themeBtn.setOnClickListener(v -> {
-            HyperUi.cycleThemeMode(this);
-            recreate();
-        });
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        tlp.rightMargin = dp(6);
-        header.addView(themeBtn, tlp);
-
-        TextView refresh = ui.pill("刷新", ui.accentSoft, ACCENT);
-        refresh.setOnClickListener(v -> new Thread(this::refreshStatus).start());
-        header.addView(refresh);
-
-        pad.addView(header);
+        LinearLayout ruleBar = new LinearLayout(this);
+        ruleBar.setOrientation(LinearLayout.HORIZONTAL);
+        View ruleA = new View(this);
+        ruleA.setBackgroundColor(ACCENT);
+        ruleBar.addView(ruleA, new LinearLayout.LayoutParams(dp(56), dp(2)));
+        View ruleB = new View(this);
+        ruleB.setBackgroundColor(ui.border);
+        LinearLayout.LayoutParams rblp = new LinearLayout.LayoutParams(0, Math.max(1, dp(1)), 1f);
+        rblp.gravity = Gravity.BOTTOM;
+        ruleBar.addView(ruleB, rblp);
+        pad.addView(ruleBar, ui.lpMatchWrap(0, 4));
 
         // ------------------------------------------------ 3-step quick guide
         LinearLayout guideCard = card();
@@ -324,7 +355,8 @@ public class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(BG);
         scroll.addView(pad);
-        setContentView(scroll);
+        outer.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        setContentView(outer);
 
         new Thread(this::refreshStatus).start();
 
@@ -334,15 +366,17 @@ public class MainActivity extends Activity {
             if ("root".equals(extra) || "bank".equals(extra)) {
                 getIntent().removeExtra("flag");
                 String label = "root".equals(extra) ? "工作模式 (Root)" : "银行模式 (纯净原厂态)";
-                new AlertDialog.Builder(this)
-                        .setTitle("确认切换下次启动模式")
-                        .setMessage("收到外部切换请求，是否将下次启动模式设为「" + label + "」？")
-                        .setPositiveButton("确认写入", (d, w) -> {
+                ui.showConfirmDialog(
+                        this,
+                        "EXT.FLAG",
+                        "确认切换下次启动模式",
+                        "收到外部切换请求，是否将下次启动模式设为「" + label + "」？",
+                        "EXECUTE // 确认写入",
+                        false,
+                        () -> {
                             log("用户已确认外部切换请求: flag=" + extra);
                             new Thread(() -> writeFlag(extra, true)).start();
-                        })
-                        .setNegativeButton("拒绝", (d, w) -> log("已拒绝外部 flag=" + extra + " 请求"))
-                        .show();
+                        });
             }
         }
 
@@ -375,10 +409,10 @@ public class MainActivity extends Activity {
         b.setTextSize(14);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setAllCaps(false);
-        b.setTextColor(Color.WHITE);
+        b.setTextColor(TEXT);
         b.setGravity(Gravity.CENTER);
         b.setPadding(0, dp(10), 0, dp(10));
-        b.setBackground(gradient(0xFF27408B, 0xFF1B2C57, 18));
+        b.setBackground(ui.chamfer(INSET, ui.borderBright, ui.p.cutDp));
         int id = getResources().getIdentifier(iconRes.substring(iconRes.indexOf('/') + 1),
                 "drawable", getPackageName());
         if (id != 0) {
@@ -441,12 +475,14 @@ public class MainActivity extends Activity {
             for (int i = 0; i < pkgs.length; i++) {
                 labels[i] = uniq.get(pkgs[i]) + "\n" + pkgs[i];
             }
-            new AlertDialog.Builder(this)
-                    .setTitle("选择开机自动进入的银行 app")
-                    .setItems(labels, (dlg, which) -> new Thread(() ->
-                            runAutoBankSwitch(pkgs[which])).start())
-                    .setNegativeButton("取消", null)
-                    .show();
+            ui.showChoiceDialog(
+                    this,
+                    "AUTO.BANK",
+                    "选择开机自动进入的银行 App",
+                    "选定后自动写入银行模式标记并重启，开机一次性直达目标应用",
+                    labels,
+                    -1,
+                    which -> new Thread(() -> runAutoBankSwitch(pkgs[which])).start());
         } catch (Throwable t) {
             log("!! 选择器失败: " + t.getMessage());
         }
@@ -591,40 +627,40 @@ public class MainActivity extends Activity {
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(22), dp(22), dp(22), dp(22));
-        box.setBackground(rounded(CARD, STROKE, 20));
+        box.setBackground(ui.chamfer(CARD, ACCENT, ui.p.cutDp, true, 0));
+        box.addView(ui.hazardBar(4));
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(20), dp(16), dp(20), dp(18));
+        box.addView(body);
         frame.addView(box);
 
-        box.addView(text("标志已写入", 18, TEXT, true));
-
+        body.addView(ui.mono("FLAG COMMITTED // NEXT BOOT", 10f, ACCENT, true));
         String modeName = "root".equals(value) ? "工作模式" : "银行模式";
-        box.addView(text("已排队：" + modeName, 18, TEXT, true));
+        TextView headT = ui.text("已排队：" + modeName, 18, TEXT, true);
+        headT.setPadding(0, dp(4), 0, 0);
+        body.addView(headT);
 
-        final TextView msg = text("当前模式不变，即将重启生效", 14, MUTED, false);
+        final TextView msg = text("当前模式不变，重启后自动进入目标模式", 13, MUTED, false);
         msg.setLineSpacing(dp(2), 1f);
         LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        mlp.topMargin = dp(14);
-        box.addView(msg, mlp);
+        mlp.topMargin = dp(10);
+        body.addView(msg, mlp);
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rlp.topMargin = dp(22);
-        box.addView(row, rlp);
+        rlp.topMargin = dp(20);
+        body.addView(row, rlp);
 
-        TextView later = text("稍后", 15, MUTED, false);
-        later.setPadding(dp(18), dp(10), dp(18), dp(10));
-        later.setBackground(rounded(Color.TRANSPARENT, 0, 14));
+        TextView later = ui.chip("LATER // 稍后", INSET, MUTED, ui.border);
         later.setOnClickListener(x -> dialog.dismiss());
         row.addView(later);
 
-        TextView go = text("立即重启", 15, Color.WHITE, false);
-        go.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        go.setPadding(dp(18), dp(10), dp(18), dp(10));
-        go.setBackground(rounded(ACCENT, 0, 14));
+        TextView go = ui.chip("REBOOT // 立即重启", ACCENT, ui.textOnAccent, ACCENT);
         go.setOnClickListener(x -> {
             msg.setText("正在尝试通过 su / Shizuku 重启…");
             go.setText("重启中…");
@@ -889,17 +925,15 @@ public class MainActivity extends Activity {
     }
 
     private LinearLayout card() {
-        LinearLayout c = new LinearLayout(this);
-        c.setOrientation(LinearLayout.VERTICAL);
-        c.setPadding(dp(20), dp(14), dp(20), dp(14));
-        c.setBackground(rounded(CARD, STROKE, 24));
+        LinearLayout c = ui.card();
+        c.setPadding(dp(16), dp(12), dp(16), dp(12));
         return c;
     }
 
     private LinearLayout.LayoutParams cardLp() {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(12);
+        lp.topMargin = dp(10);
         return lp;
     }
 
@@ -908,14 +942,12 @@ public class MainActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         View dot = new View(this);
-        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(8), dp(8));
-        dlp.rightMargin = dp(8);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(4), dp(11));
+        dlp.rightMargin = dp(7);
         dot.setLayoutParams(dlp);
-        dot.setBackground(rounded(dotColor, 0, 4));
+        dot.setBackgroundColor(dotColor);
         row.addView(dot);
-        TextView t = text(s, 12, MUTED, true);
-        t.setAllCaps(true);
-        t.setLetterSpacing(0.04f);
+        TextView t = ui.mono(s, 10.5f, dotColor, true);
         row.addView(t);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -924,23 +956,16 @@ public class MainActivity extends Activity {
         return row;
     }
 
-    private GradientDrawable gradient(int from, int to, int radius) {
-        GradientDrawable d = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[]{from, to});
-        d.setShape(GradientDrawable.RECTANGLE);
-        d.setCornerRadius(dp(radius));
-        return d;
+    private Drawable gradient(int from, int to, int radius) {
+        return ui.chamfer(from, to, ui.p.cutDp);
     }
 
-    /** ACTIVE mode side: dimmed + disabled; the other side: full color + 2dp stroke. */
+    /** ACTIVE mode side: dimmed + disabled; the other side: full color + bright stroke. */
     private void applyFlagBtnEmphasis(Button b, boolean active, int from, int to, int stroke) {
         if (b == null) return;
         b.setAlpha(active ? .45f : 1f);
         b.setEnabled(!active);
-        GradientDrawable g = gradient(from, to, 18);
-        if (!active) {
-            g.setStroke(dp(2), stroke);
-        }
-        b.setBackground(g);
+        b.setTextColor(active ? MUTED : ui.textOnAccent);
+        b.setBackground(ui.chamfer(active ? INSET : from, active ? ui.border : stroke, ui.p.cutDp));
     }
 }
