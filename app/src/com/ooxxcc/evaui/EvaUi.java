@@ -1,16 +1,10 @@
-package com.ooxxcc.bankmode;
+package com.ooxxcc.evaui;
 
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.ColorFilter;
-import android.graphics.Paint;
-import android.graphics.Path;
-import android.graphics.PixelFormat;
-import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
@@ -28,16 +22,17 @@ import android.widget.Switch;
 import android.widget.TextView;
 
 /**
- * 原生零依赖 Evangelion / NERV 指挥室风格 UI 套件（参考 https://www.ff.bio/ui/evangelion）。
+ * 独立零依赖 Evangelion / NERV 指挥室 UI 门面（参考 https://www.ff.bio/ui/evangelion）。
  *
- * <p>核心视觉语言：
+ * <p>统一门面职责：
  * <ul>
- *   <li>三套一键切换主题：{@code ORIGINAL}（经典 NERV 橙/绿/红）/ {@code MODERN}（ff.bio 现代遥测金）/ {@code MONO}（极简黑白监控）；</li>
- *   <li>45° 硬切角面板（{@link ChamferDrawable}）+ 1px 战术线框 + 四角准星角标（{@code ┌ ┐ └ ┘}）；</li>
- *   <li>45° 倾斜警示条纹（{@link HazardStripeDrawable}）；</li>
- *   <li>硬边机械拨动开关（非气泡圆角）、等宽遥测数据块、全暗色切角弹窗；</li>
- *   <li>完全零第三方依赖，单包体积增量 &lt; 12KB，可直接跨全部插件仓库复用。</li>
+ *   <li>三态主题（ORIGINAL / MODERN / MONO）持久化与切换；</li>
+ *   <li>窗口暗色化、45° 硬切角面板、警示条纹、硬边机械拨动开关、暗色切角弹窗；</li>
+ *   <li>全部基础卡片/按钮/航遥测块工厂；</li>
+ *   <li>{@link EvaTelemetryViews} 9 类 NERV 特色控件工厂（六角場、数码管、分段仪表、示波、MAGI、警示牌、扇区表、终端日志、战术滑块）。</li>
  * </ul>
+ *
+ * <p>零 Xposed / 零 HyperUi 依赖，可直接跨全部插件仓库复用。</p>
  */
 public final class EvaUi {
 
@@ -67,7 +62,7 @@ public final class EvaUi {
     public final int blue;
     public final int blueSoft;
 
-    private final Context ctx;
+    final Context ctx;
     private int mSectionSeq = 0;
 
     private EvaUi(Context ctx, EvaPalette palette) {
@@ -94,6 +89,8 @@ public final class EvaUi {
         this.blue = palette.blue;
         this.blueSoft = palette.blueSoft;
     }
+
+    // ---- 主题持久化 ----
 
     public static int getThemeMode(Context ctx) {
         SharedPreferences sp = ctx.getSharedPreferences(PREF_UI, Context.MODE_PRIVATE);
@@ -142,9 +139,11 @@ public final class EvaUi {
         return v * ctx.getResources().getDisplayMetrics().density;
     }
 
-    /** 45° 切角面板 Drawable（可选四角准星角标与左侧状态色带）。 */
+    // ---- 基础几何工厂 ----
+
+    /** 45° 四角切角面板 Drawable（可选四角准星角标与左侧状态色带）。 */
     public Drawable chamfer(int fillColor, int strokeColor, int cutDp, boolean brackets, int leftBarColor) {
-        return new ChamferDrawable(
+        return new EvaDrawables.ChamferDrawable(
                 fillColor,
                 strokeColor,
                 dpf(1f),
@@ -159,7 +158,7 @@ public final class EvaUi {
         return chamfer(fillColor, strokeColor, cutDp, false, 0);
     }
 
-    /** 兼容旧 HyperUi.rounded 调用点：映射为硬切角面板。 */
+    /** 兼容旧 rounded 调用点：映射为硬切角面板。 */
     public Drawable rounded(int fill, int stroke, int radiusDp) {
         int cut = (radiusDp >= 12) ? p.cutDp : Math.min(4, Math.max(2, radiusDp / 2));
         return chamfer(fill, stroke != 0 ? stroke : border, cut, false, 0);
@@ -168,7 +167,7 @@ public final class EvaUi {
     /** 45° 倾斜警示条纹视图（NERV 指挥室标志性元素）。 */
     public View hazardBar(int heightDp, int colorA, int colorB) {
         View v = new View(ctx);
-        v.setBackground(new HazardStripeDrawable(colorA, colorB, dpf(7f)));
+        v.setBackground(new EvaDrawables.HazardStripeDrawable(colorA, colorB, dpf(7f)));
         v.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp)));
         return v;
@@ -177,6 +176,8 @@ public final class EvaUi {
     public View hazardBar(int heightDp) {
         return hazardBar(heightDp, p.stripeA, p.stripeB);
     }
+
+    // ---- 文字 ----
 
     public TextView text(String s, float sp, int color, boolean bold) {
         TextView tv = new TextView(ctx);
@@ -200,6 +201,8 @@ public final class EvaUi {
         }
         return tv;
     }
+
+    // ---- 分区头 / 卡片 ----
 
     /** 带编号与横向刻度线的 NERV 分区头栏（如 01 // 顶栏与底栏 ──── [04]）。 */
     public LinearLayout sectionHeader(String title) {
@@ -272,6 +275,8 @@ public final class EvaUi {
         v.setLayoutParams(lp);
         return v;
     }
+
+    // ---- 角标 / 按钮 / 遥测块 ----
 
     /** 战术等宽角标（带 1px 彩色线框 + 暗色底纹，无泡泡圆角）。 */
     public TextView badgeBox(String label, int color) {
@@ -405,9 +410,9 @@ public final class EvaUi {
         int thumbH = dp(18);
         int inset = dp(3);
 
-        Drawable trackOn = new SizedChamferDrawable(
+        Drawable trackOn = new EvaDrawables.SizedChamferDrawable(
                 accentSoft, accent, dpf(1.2f), dpf(4f), trackW, trackH);
-        Drawable trackOff = new SizedChamferDrawable(
+        Drawable trackOff = new EvaDrawables.SizedChamferDrawable(
                 bg, border, dpf(1.2f), dpf(4f), trackW, trackH);
 
         StateListDrawable track = new StateListDrawable();
@@ -415,12 +420,12 @@ public final class EvaUi {
         track.addState(new int[]{}, trackOff);
         sw.setTrackDrawable(track);
 
-        Drawable thumbOnRaw = new SizedChamferDrawable(
+        Drawable thumbOnRaw = new EvaDrawables.SizedChamferDrawable(
                 accent, accent, 0f, dpf(2.5f), thumbW, thumbH);
         LayerDrawable thumbOn = new LayerDrawable(new Drawable[]{thumbOnRaw});
         thumbOn.setLayerInset(0, inset, inset, inset, inset);
 
-        Drawable thumbOffRaw = new SizedChamferDrawable(
+        Drawable thumbOffRaw = new EvaDrawables.SizedChamferDrawable(
                 muted, muted, 0f, dpf(2.5f), thumbW, thumbH);
         LayerDrawable thumbOff = new LayerDrawable(new Drawable[]{thumbOffRaw});
         thumbOff.setLayerInset(0, inset, inset, inset, inset);
@@ -430,6 +435,8 @@ public final class EvaUi {
         thumb.addState(new int[]{}, thumbOff);
         sw.setThumbDrawable(thumb);
     }
+
+    // ---- 暗色弹窗 ----
 
     /** 暗色切角单选弹窗（彻底消灭刺眼白底系统弹窗）。 */
     public void showChoiceDialog(
@@ -580,6 +587,8 @@ public final class EvaUi {
         void onChoose(int index);
     }
 
+    // ---- 布局参数 ----
+
     public LinearLayout.LayoutParams lpMatchWrap(int topDp, int bottomDp) {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -588,198 +597,110 @@ public final class EvaUi {
         return lp;
     }
 
-    /**
-     * 45° 切角多边形 Drawable（切右上 + 左下角，呈现经典 NERV 终端面板轮廓，可选四角 L 准星与左侧色带）。
-     */
-    private static class ChamferDrawable extends Drawable {
-        private final Paint mFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint mStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint mBracketPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint mBarPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Path mPath = new Path();
-        private final float mCut;
-        private final float mStrokeW;
-        private final float mBracketLen;
-        private final float mBarW;
-        private final boolean mHasStroke;
-        private final boolean mHasBrackets;
-        private final boolean mHasLeftBar;
+    // ---- 9 类 NERV 特色控件工厂 ----
 
-        ChamferDrawable(
-                int fillColor,
-                int strokeColor,
-                float strokeW,
-                float cutPx,
-                int bracketColor,
-                float bracketLenPx,
-                int leftBarColor,
-                float leftBarW) {
-            mFillPaint.setStyle(Paint.Style.FILL);
-            mFillPaint.setColor(fillColor);
-            mStrokeW = strokeW;
-            mHasStroke = (strokeColor != 0 && strokeW > 0f);
-            if (mHasStroke) {
-                mStrokePaint.setStyle(Paint.Style.STROKE);
-                mStrokePaint.setStrokeWidth(strokeW);
-                mStrokePaint.setColor(strokeColor);
-            }
-            mCut = cutPx;
-            mHasBrackets = (bracketColor != 0 && bracketLenPx > 0f);
-            mBracketLen = bracketLenPx;
-            if (mHasBrackets) {
-                mBracketPaint.setStyle(Paint.Style.STROKE);
-                mBracketPaint.setStrokeWidth(Math.max(1.5f, strokeW * 1.4f));
-                mBracketPaint.setColor(bracketColor);
-            }
-            mHasLeftBar = (leftBarColor != 0 && leftBarW > 0f);
-            mBarW = leftBarW;
-            if (mHasLeftBar) {
-                mBarPaint.setStyle(Paint.Style.FILL);
-                mBarPaint.setColor(leftBarColor);
-            }
-        }
-
-        @Override
-        public void draw(Canvas canvas) {
-            Rect r = getBounds();
-            if (r.width() <= 0 || r.height() <= 0) return;
-            float inset = mStrokeW * 0.5f;
-            float l = r.left + inset;
-            float t = r.top + inset;
-            float right = r.right - inset;
-            float b = r.bottom - inset;
-            float c = Math.min(mCut, Math.min((right - l) * 0.35f, (b - t) * 0.35f));
-
-            mPath.reset();
-            mPath.moveTo(l, t);
-            mPath.lineTo(right - c, t);
-            mPath.lineTo(right, t + c);
-            mPath.lineTo(right, b);
-            mPath.lineTo(l + c, b);
-            mPath.lineTo(l, b - c);
-            mPath.close();
-
-            canvas.drawPath(mPath, mFillPaint);
-
-            if (mHasLeftBar) {
-                int save = canvas.save();
-                canvas.clipPath(mPath);
-                canvas.drawRect(l, t, l + mBarW, b, mBarPaint);
-                canvas.restoreToCount(save);
-            }
-
-            if (mHasStroke) {
-                canvas.drawPath(mPath, mStrokePaint);
-            }
-
-            if (mHasBrackets) {
-                float bl = Math.min(mBracketLen, Math.min((right - l) * 0.2f, (b - t) * 0.25f));
-                // 左上 L 角标
-                canvas.drawLine(l, t, l + bl, t, mBracketPaint);
-                canvas.drawLine(l, t, l, t + bl, mBracketPaint);
-                // 右下 L 角标
-                canvas.drawLine(right - bl, b, right, b, mBracketPaint);
-                canvas.drawLine(right, b - bl, right, b, mBracketPaint);
-            }
-        }
-
-        @Override
-        public void setAlpha(int alpha) {
-            mFillPaint.setAlpha(alpha);
-            mStrokePaint.setAlpha(alpha);
-            mBracketPaint.setAlpha(alpha);
-            mBarPaint.setAlpha(alpha);
-        }
-
-        @Override
-        public void setColorFilter(ColorFilter colorFilter) {
-            mFillPaint.setColorFilter(colorFilter);
-            mStrokePaint.setColorFilter(colorFilter);
-        }
-
-        @Override
-        @SuppressWarnings("deprecation")
-        public int getOpacity() {
-            return PixelFormat.TRANSLUCENT;
-        }
+    /** 六角場蜂窝矩阵（行间错位；状态 0..4 = 熄灭/微亮/正常/告警/危急）。 */
+    public EvaTelemetryViews.HexFieldView hexField(int cols, int rows) {
+        EvaTelemetryViews.HexFieldView v = new EvaTelemetryViews.HexFieldView(this, cols, rows);
+        v.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return v;
     }
 
-    private static final class SizedChamferDrawable extends ChamferDrawable {
-        private final int mW;
-        private final int mH;
-
-        SizedChamferDrawable(int fill, int stroke, float strokeW, float cutPx, int w, int h) {
-            super(fill, stroke, strokeW, cutPx, 0, 0f, 0, 0f);
-            mW = w;
-            mH = h;
-        }
-
-        @Override
-        public int getIntrinsicWidth() {
-            return mW;
-        }
-
-        @Override
-        public int getIntrinsicHeight() {
-            return mH;
-        }
+    /** 活動限界 7 段数码管（矢量斜切 + 未亮残影）。 */
+    public EvaTelemetryViews.SevenSegmentView sevenSegment(int digits, String value) {
+        EvaTelemetryViews.SevenSegmentView v = new EvaTelemetryViews.SevenSegmentView(this);
+        v.setDigits(digits, value);
+        v.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return v;
     }
 
-    /** 45° 重复斜纹警示条（NERV 指挥台招牌边框装饰）。 */
-    private static final class HazardStripeDrawable extends Drawable {
-        private final Paint mBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint mStripePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Path mStripePath = new Path();
-        private final float mStripeW;
+    /** 分段发光块仪表（含告警分区与 0/25/50/75/100 刻度尺）。 */
+    public EvaTelemetryViews.SegmentedMeterView segmentedMeter(
+            int segments, float ratio, String eyebrow) {
+        EvaTelemetryViews.SegmentedMeterView v = new EvaTelemetryViews.SegmentedMeterView(this);
+        v.setSegments(segments);
+        v.setRatio(ratio);
+        v.setEyebrow(eyebrow);
+        v.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return v;
+    }
 
-        HazardStripeDrawable(int stripeColor, int bgColor, float stripeWidthPx) {
-            mBgPaint.setStyle(Paint.Style.FILL);
-            mBgPaint.setColor(bgColor);
-            mStripePaint.setStyle(Paint.Style.FILL);
-            mStripePaint.setColor(stripeColor);
-            mStripeW = Math.max(4f, stripeWidthPx);
+    /** 双轨示波曲线（MODE_LINE）。 */
+    public EvaTelemetryViews.WaveformTraceView waveformLine(float[] a, float[] b, float threshold) {
+        EvaTelemetryViews.WaveformTraceView v = new EvaTelemetryViews.WaveformTraceView(this);
+        v.setMode(EvaTelemetryViews.WaveformTraceView.MODE_LINE);
+        v.setSeries(a, b);
+        v.setThreshold(threshold);
+        v.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return v;
+    }
+
+    /** 分段柱状图（MODE_BAR）。 */
+    public EvaTelemetryViews.WaveformTraceView waveformBars(float[] bars, float threshold) {
+        EvaTelemetryViews.WaveformTraceView v = new EvaTelemetryViews.WaveformTraceView(this);
+        v.setMode(EvaTelemetryViews.WaveformTraceView.MODE_BAR);
+        v.setBars(bars);
+        v.setThreshold(threshold);
+        v.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return v;
+    }
+
+    /** MAGI 三节点共识拓扑矩阵（states: 0=在线 1=降级 2=离线）。 */
+    public EvaTelemetryViews.MagiTriadView magiTriad(String[] labels, int[] states, String consensus) {
+        EvaTelemetryViews.MagiTriadView v = new EvaTelemetryViews.MagiTriadView(this);
+        for (int i = 0; i < 3; i++) {
+            String lb = labels != null && i < labels.length ? labels[i] : null;
+            int st = states != null && i < states.length ? states[i] : EvaTelemetryViews.MagiTriadView.STATE_OFFLINE;
+            v.setNode(i, lb, st);
         }
+        v.setConsensus(consensus);
+        v.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return v;
+    }
 
-        @Override
-        public void draw(Canvas canvas) {
-            Rect r = getBounds();
-            if (r.width() <= 0 || r.height() <= 0) return;
-            int save = canvas.save();
-            canvas.clipRect(r);
-            canvas.drawRect(r, mBgPaint);
+    /** 上下 {@code >>>} 箭头封条 + 高对比双语警示牌。 */
+    public EvaTelemetryViews.AlertPlateView alertPlate(String title, boolean danger) {
+        EvaTelemetryViews.AlertPlateView v = new EvaTelemetryViews.AlertPlateView(this);
+        v.setDanger(danger);
+        v.setPlateTitle(title);
+        v.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return v;
+    }
 
-            float h = r.height();
-            float step = mStripeW * 2f;
-            float startX = r.left - h - step;
-            float endX = r.right + h + step;
-            for (float x = startX; x < endX; x += step) {
-                mStripePath.reset();
-                mStripePath.moveTo(x, r.bottom);
-                mStripePath.lineTo(x + mStripeW, r.bottom);
-                mStripePath.lineTo(x + mStripeW + h, r.top);
-                mStripePath.lineTo(x + h, r.top);
-                mStripePath.close();
-                canvas.drawPath(mStripePath, mStripePaint);
-            }
-            canvas.restoreToCount(save);
-        }
+    /** 紧凑多列扇区状态表。 */
+    public EvaTelemetryViews.SectorTableView sectorTable(String... columns) {
+        EvaTelemetryViews.SectorTableView v = new EvaTelemetryViews.SectorTableView(this);
+        v.setColumns(columns);
+        v.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return v;
+    }
 
-        @Override
-        public void setAlpha(int alpha) {
-            mBgPaint.setAlpha(alpha);
-            mStripePaint.setAlpha(alpha);
-        }
+    /** 网格底纹单宽诊断终端日志框。 */
+    public EvaTelemetryViews.TerminalLogView terminalLog(int maxLines) {
+        EvaTelemetryViews.TerminalLogView v = new EvaTelemetryViews.TerminalLogView(this);
+        v.setMaxLines(maxLines);
+        v.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return v;
+    }
 
-        @Override
-        public void setColorFilter(ColorFilter colorFilter) {
-            mBgPaint.setColorFilter(colorFilter);
-            mStripePaint.setColorFilter(colorFilter);
-        }
-
-        @Override
-        @SuppressWarnings("deprecation")
-        public int getOpacity() {
-            return PixelFormat.OPAQUE;
-        }
+    /** 战术步进滑块（刻度槽 + 硬切角滑块 + 实时单宽读数）。 */
+    public EvaTelemetryViews.TacticalSliderRow tacticalSlider(
+            String title, int min, int max, int step, int value) {
+        EvaTelemetryViews.TacticalSliderRow v = new EvaTelemetryViews.TacticalSliderRow(this, title);
+        v.setRange(min, max, step);
+        v.setValue(value);
+        v.updateReadout();
+        v.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return v;
     }
 }
