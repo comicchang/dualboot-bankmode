@@ -131,61 +131,66 @@ public class MainActivity extends Activity {
         pad.setPadding(dp(14), dp(12), dp(14), dp(24));
         pad.setBackgroundColor(BG);
 
-        // ------------------------------------------------ MAGI masthead
-        LinearLayout telemetryRow = new LinearLayout(this);
-        telemetryRow.setOrientation(LinearLayout.HORIZONTAL);
-        telemetryRow.setGravity(Gravity.CENTER_VERTICAL);
-        telemetryRow.addView(ui.mono("MAGI-07 // DUAL.BOOT", 10f, ACCENT, true),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (ui.isEva()) {
+            // ------------------------------------------------ MAGI masthead
+            LinearLayout telemetryRow = new LinearLayout(this);
+            telemetryRow.setOrientation(LinearLayout.HORIZONTAL);
+            telemetryRow.setGravity(Gravity.CENTER_VERTICAL);
+            telemetryRow.addView(ui.mono("MAGI-07 // DUAL.BOOT", 10f, ACCENT, true),
+                    new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView themeBtn = ui.chip(EvaUi.themeModeLabel(this), INSET, TEXT, ui.borderBright);
-        themeBtn.setOnClickListener(v -> {
-            EvaUi.cycleThemeMode(this);
-            recreate();
-        });
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tlp.rightMargin = dp(6);
-        telemetryRow.addView(themeBtn, tlp);
+            TextView themeBtn = ui.chip(EvaUi.themeModeLabel(this), INSET, TEXT, ui.borderBright);
+            themeBtn.setOnClickListener(v -> {
+                EvaUi.cycleThemeMode(this);
+                recreate();
+            });
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tlp.rightMargin = dp(6);
+            telemetryRow.addView(themeBtn, tlp);
 
-        TextView refresh = ui.chip("SYNC", ui.accentSoft, ACCENT, ACCENT);
-        refresh.setOnClickListener(v -> new Thread(this::refreshStatus).start());
-        telemetryRow.addView(refresh);
-        pad.addView(telemetryRow, ui.lpMatchWrap(0, 10));
+            TextView refresh = ui.chip("SYNC", ui.accentSoft, ACCENT, ACCENT);
+            refresh.setOnClickListener(v -> new Thread(this::refreshStatus).start());
+            telemetryRow.addView(refresh);
+            pad.addView(telemetryRow, ui.lpMatchWrap(0, 10));
 
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        View rail = new View(this);
-        rail.setBackgroundColor(ACCENT);
-        LinearLayout.LayoutParams railLp = new LinearLayout.LayoutParams(dp(3), dp(36));
-        railLp.rightMargin = dp(10);
-        header.addView(rail, railLp);
+            LinearLayout header = new LinearLayout(this);
+            header.setOrientation(LinearLayout.HORIZONTAL);
+            header.setGravity(Gravity.CENTER_VERTICAL);
+            View rail = new View(this);
+            rail.setBackgroundColor(ACCENT);
+            LinearLayout.LayoutParams railLp = new LinearLayout.LayoutParams(dp(3), dp(36));
+            railLp.rightMargin = dp(10);
+            header.addView(rail, railLp);
 
-        LinearLayout hText = new LinearLayout(this);
-        hText.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        hText.setLayoutParams(hlp);
-        TextView title = ui.text("BANKMODE", 23, TEXT, true);
-        if (Build.VERSION.SDK_INT >= 21) title.setLetterSpacing(0.08f);
-        TextView sub = ui.mono("NERV DUAL-INIT CONTROLLER // 工作态 Root ↔ 银行纯净态", 10f, MUTED, false);
-        sub.setPadding(0, dp(2), 0, 0);
-        hText.addView(title);
-        hText.addView(sub);
-        header.addView(hText);
-        pad.addView(header, ui.lpMatchWrap(0, 10));
+            LinearLayout hText = new LinearLayout(this);
+            hText.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            hText.setLayoutParams(hlp);
+            TextView title = ui.text("BANKMODE", 23, TEXT, true);
+            if (Build.VERSION.SDK_INT >= 21) title.setLetterSpacing(0.08f);
+            TextView sub = ui.mono("NERV DUAL-INIT CONTROLLER // 工作态 Root ↔ 银行纯净态", 10f, MUTED, false);
+            sub.setPadding(0, dp(2), 0, 0);
+            hText.addView(title);
+            hText.addView(sub);
+            header.addView(hText);
+            pad.addView(header, ui.lpMatchWrap(0, 10));
+            pad.addView(ui.headerRule(), ui.lpMatchWrap(0, 4));
+        } else {
+            LinearLayout topBar = new LinearLayout(this);
+            topBar.setOrientation(LinearLayout.HORIZONTAL);
+            topBar.setGravity(Gravity.CENTER_VERTICAL);
+            topBar.addView(ui.text("双系统银行模式", 22, TEXT, true),
+                    new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        LinearLayout ruleBar = new LinearLayout(this);
-        ruleBar.setOrientation(LinearLayout.HORIZONTAL);
-        View ruleA = new View(this);
-        ruleA.setBackgroundColor(ACCENT);
-        ruleBar.addView(ruleA, new LinearLayout.LayoutParams(dp(56), dp(2)));
-        View ruleB = new View(this);
-        ruleB.setBackgroundColor(ui.border);
-        LinearLayout.LayoutParams rblp = new LinearLayout.LayoutParams(0, Math.max(1, dp(1)), 1f);
-        rblp.gravity = Gravity.BOTTOM;
-        ruleBar.addView(ruleB, rblp);
-        pad.addView(ruleBar, ui.lpMatchWrap(0, 4));
+            TextView refresh = ui.chip("刷新状态", ui.accentSoft, ACCENT, ACCENT);
+            refresh.setOnClickListener(v -> new Thread(this::refreshStatus).start());
+            topBar.addView(refresh);
+            pad.addView(topBar, ui.lpMatchWrap(4, 4));
+
+            pad.addView(ui.text("工作态 Root 与银行纯净原厂态安全双启动控制", 12.5f, MUTED, false),
+                    ui.lpMatchWrap(0, 6));
+        }
 
         // ------------------------------------------------ 3-step quick guide
         LinearLayout guideCard = card();
@@ -354,6 +359,9 @@ public class MainActivity extends Activity {
         logCard.addView(logScroll, llp);
         pad.addView(logCard, cardLp());
 
+        // ------------------------------------------------ 界面风格（标准界面 ↔ EVA 主题切换）
+        ui.addAppearanceSection(this, pad);
+
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(BG);
         scroll.addView(pad);
@@ -373,7 +381,7 @@ public class MainActivity extends Activity {
                         "EXT.FLAG",
                         "确认切换下次启动模式",
                         "收到外部切换请求，是否将下次启动模式设为「" + label + "」？",
-                        "EXECUTE // 确认写入",
+                        ui.pick("EXECUTE // 确认写入", "确认写入"),
                         false,
                         () -> {
                             log("用户已确认外部切换请求: flag=" + extra);
@@ -943,14 +951,17 @@ public class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        View dot = new View(this);
-        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(4), dp(11));
-        dlp.rightMargin = dp(7);
-        dot.setLayoutParams(dlp);
-        dot.setBackgroundColor(dotColor);
-        row.addView(dot);
-        TextView t = ui.mono(s, 10.5f, dotColor, true);
-        row.addView(t);
+        if (ui.isEva()) {
+            View dot = new View(this);
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(4), dp(11));
+            dlp.rightMargin = dp(7);
+            dot.setLayoutParams(dlp);
+            dot.setBackgroundColor(dotColor);
+            row.addView(dot);
+            row.addView(ui.mono(s, 10.5f, dotColor, true));
+        } else {
+            row.addView(ui.text(s, 13f, dotColor, true));
+        }
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.bottomMargin = dp(8);
