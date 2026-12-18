@@ -123,7 +123,6 @@ public class MainActivity extends Activity {
         LinearLayout outer = new LinearLayout(this);
         outer.setOrientation(LinearLayout.VERTICAL);
         outer.setBackgroundColor(BG);
-        outer.setFitsSystemWindows(true);
         outer.addView(ui.hazardBar(5));
 
         LinearLayout pad = new LinearLayout(this);
@@ -366,6 +365,7 @@ public class MainActivity extends Activity {
         scroll.setBackgroundColor(BG);
         scroll.addView(pad);
         outer.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        ui.applyEdgeToEdge(outer, scroll, false);
         setContentView(outer);
 
         new Thread(this::refreshStatus).start();
