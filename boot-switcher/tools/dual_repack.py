@@ -33,6 +33,7 @@ Usage:
 import argparse
 import hashlib
 import lzma
+import shutil
 import struct
 import subprocess
 import sys
@@ -319,8 +320,9 @@ def main():
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     new_rd = (tmp / "ramdisk-new.lz4").read_bytes()
 
-    # rebuild boot image v4 via AOSP mkbootimg
+    # rebuild boot image v4 via AOSP mkbootimg (保留原 header 的 cmdline，防丢失启动参数)
     osv = parse_os_fields(base)
+    orig_cmdline = base[44:44 + 1536].split(b"\x00", 1)[0].decode("ascii", errors="strict")
     v_major, v_minor, v_patch = (osv >> 25) & 0x7F, (osv >> 18) & 0x7F, (osv >> 11) & 0x7F
     p_year, p_month = ((osv >> 4) & 0x7F) + 2000, osv & 0xF
     kernel_stub = tmp / "kernel-empty"
@@ -333,7 +335,7 @@ def main():
         "--header_version", "4",
         "--os_version", f"{v_major}.{v_minor}.{v_patch}",
         "--os_patch_level", f"{p_year}-{p_month:02d}",
-        "--cmdline", "",
+        "--cmdline", orig_cmdline,
         "--output", str(raw),
     ], check=True)
     payload = raw.read_bytes()
@@ -351,7 +353,9 @@ def main():
     out += footer_new
     assert len(out) == orig_size
 
-    Path(args.out).write_bytes(bytes(out))
+    # 先写临时文件并完成全量 audit，全部通过后再原子替换目标路径，避免审计失败遗留损坏镜像
+    staged = tmp / "dual-staged.img"
+    staged.write_bytes(bytes(out))
 
     # post-build audit: every preserved cpio entry must round-trip all header
     # fields (the v1 image shipped with zeroed rdev on /dev nodes)
@@ -361,7 +365,8 @@ def main():
         expected_added = set()
         data_ok = {"init", "overlay.d/sbin/init-ld.xz"} if replaced_ld else {"init"}
     audit(cpio_parse((tmp / "ramdisk.cpio").read_bytes())[0],
-          Path(args.out), hdr_size, len(new_rd), expected_added, data_ok)
+          staged, hdr_size, len(new_rd), expected_added, data_ok)
+    shutil.move(str(staged), str(Path(args.out)))
 
     print(f"ramdisk: {ramdisk_size} -> {len(new_rd)} bytes (lz4 legacy)")
     print(f"init replaced: {replaced_init}, init-ld replaced: {replaced_ld}")
