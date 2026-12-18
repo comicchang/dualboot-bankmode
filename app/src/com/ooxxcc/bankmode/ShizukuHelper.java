@@ -94,7 +94,7 @@ final class ShizukuHelper {
 
     /** The IShizukuService binder once delivered; binder-pool writes, UI reads. */
     private static volatile IBinder sService;
-    private static volatile boolean sAttached;
+    private static volatile IBinder sAttachedBinder;
 
     /** Fired when the server pushes an event on our application callback. */
     private static volatile Runnable sPermissionPrompt;
@@ -116,6 +116,9 @@ final class ShizukuHelper {
                 IBinder b = data.readStrongBinder();
                 data.readString();
                 if (b != null && b.pingBinder()) {
+                    if (sService != b) {
+                        sAttachedBinder = null;
+                    }
                     sService = b;
                 }
                 return true;
@@ -306,8 +309,12 @@ final class ShizukuHelper {
      */
     static boolean attach(Context context) {
         IBinder svc = sService;
-        if (svc == null || sAttached) {
-            return svc != null;
+        if (svc == null || !svc.pingBinder()) {
+            sAttachedBinder = null;
+            return false;
+        }
+        if (sAttachedBinder == svc) {
+            return true;
         }
         String pkg = context.getPackageName();
         Parcel data = Parcel.obtain();
@@ -322,7 +329,7 @@ final class ShizukuHelper {
             args.writeToParcel(data, 0);
             svc.transact(TX_ATTACH_APP_BUNDLE, data, reply, 0);
             reply.readException();
-            sAttached = true;
+            sAttachedBinder = svc;
             return true;
         } catch (Throwable ignored) {
             // fall through to the string-pkg variant
@@ -338,7 +345,7 @@ final class ShizukuHelper {
             data.writeString(pkg);
             svc.transact(TX_ATTACH_APP_STRING, data, reply, 0);
             reply.readException();
-            sAttached = true;
+            sAttachedBinder = svc;
             return true;
         } catch (Throwable ignored) {
             return false;
@@ -371,8 +378,8 @@ final class ShizukuHelper {
             if (proc == null) {
                 return ERR_EXEC;
             }
-            drainAndForget(proc);
-            return OK;
+            int exitCode = drainAndWaitFor(proc);
+            return exitCode == 0 ? OK : ERR_EXEC;
         } catch (SecurityException se) {
             return ERR_DENIED;
         } catch (Throwable t) {
@@ -402,14 +409,14 @@ final class ShizukuHelper {
     }
 
     /**
-     * Read the remote stdout until EOF so the command actually runs, then
-     * waitFor() it. Any failure is swallowed — the caller does not care.
+     * 读取远端输出并等待退出码；仅当返回 0 或因重启触发 DeadObjectException 断连时视为成功，
+     * 避免命令被 SELinux/权限拒绝时误报切换成功。
      */
-    private static void drainAndForget(IBinder remoteProcess) {
+    private static int drainAndWaitFor(IBinder remoteProcess) {
         try {
             drain(remoteProcess);
         } catch (Throwable ignored) {
-            // process may already be gone with the reboot
+            // 进程可能已随系统重启终止
         }
         try {
             Parcel data = Parcel.obtain();
@@ -418,12 +425,16 @@ final class ShizukuHelper {
                 data.writeInterfaceToken(SVC_REMOTE_PROCESS);
                 remoteProcess.transact(TX_REMOTE_WAIT_FOR, data, reply, 0);
                 reply.readException();
+                return reply.readInt();
             } finally {
                 data.recycle();
                 reply.recycle();
             }
-        } catch (Throwable ignored) {
-            // reboot raced us away
+        } catch (android.os.DeadObjectException doe) {
+            // 系统正在重启导致远端 Binder 断开，按成功处理
+            return 0;
+        } catch (Throwable t) {
+            return -1;
         }
     }
 

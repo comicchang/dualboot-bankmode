@@ -37,7 +37,7 @@ def parse_avb_footer(img):
     magic = b[0:4]
     if magic != b"AVBf":
         return {"magic": magic, "ERROR": "no AVBf at EOF-64"}
-    (ver_major, ver_minor, orig_size, vbmeta_off, vbmeta_size, rsv) = struct.unpack_from("<IIQQQ12s", b, 4)
+    (ver_major, ver_minor, orig_size, vbmeta_off, vbmeta_size, rsv) = struct.unpack_from(">IIQQQ28s", b, 4)
     return {"magic": "AVBf", "version": f"{ver_major}.{ver_minor}", "original_image_size": orig_size,
             "vbmeta_offset": vbmeta_off, "vbmeta_size": vbmeta_size}
 
