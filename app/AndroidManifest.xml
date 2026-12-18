@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.ooxxcc.bankmode">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <!-- Android 11+ package visibility: we must see the Shizuku manager to
          resolve its provider (binder sendBinder) and launcher intent. -->
     <queries>
@@ -13,10 +14,14 @@
     <application android:label="BankMode" android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:allowBackup="false"
+        android:resizeableActivity="true"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:defaultToDeviceProtectedStorage="true">
+        <meta-data
+            android:name="android.max_aspect"
+            android:value="2.4" />
         <activity android:name=".MainActivity" android:exported="true"
             android:directBootAware="true"
-            android:screenOrientation="portrait"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
