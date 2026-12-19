@@ -18,6 +18,7 @@ import android.text.style.ImageSpan;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -27,6 +28,7 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 
 import java.io.BufferedReader;
@@ -90,6 +92,8 @@ public class MainActivity extends Activity {
     private View modeDot;
     private TextView summaryLine;
     private TextView rowBoot, rowBootVal, bootChip, queueBanner;
+    private TextView adbStatusVal;
+    private TextView adbActionBtn;
     private TextView logView;
     private Button flagRootBtn, flagBankBtn;
     private Dialog postWriteDialog;
@@ -254,6 +258,27 @@ public class MainActivity extends Activity {
         bootRow.setLayoutParams(brlp);
         statusCard.addView(bootRow);
 
+        // 真实 ADB / 开发者选项状态行 + 一键真实开关
+        LinearLayout adbRow = new LinearLayout(this);
+        adbRow.setOrientation(LinearLayout.HORIZONTAL);
+        adbRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView adbLabel = text("调试开关", 13, MUTED, false);
+        adbStatusVal = text("检测中…", 12.5f, MUTED, true);
+        adbStatusVal.setGravity(Gravity.END);
+        LinearLayout.LayoutParams avlp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        avlp.leftMargin = dp(8);
+        avlp.rightMargin = dp(8);
+        adbActionBtn = ui.chip("关闭 ADB", ui.accentSoft, ACCENT, ACCENT);
+        adbActionBtn.setOnClickListener(v -> onToggleAdbClicked());
+        adbRow.addView(adbLabel);
+        adbRow.addView(adbStatusVal, avlp);
+        adbRow.addView(adbActionBtn);
+        LinearLayout.LayoutParams arlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        arlp.topMargin = dp(8);
+        statusCard.addView(adbRow, arlp);
+
         pad.addView(statusCard, cardLp());
 
         // ------------------------------------------------ dual-mode flag card (primary)
@@ -307,6 +332,22 @@ public class MainActivity extends Activity {
         switchHint.setGravity(Gravity.CENTER);
         switchHint.setPadding(0, dp(8), 0, 0);
         dualCard.addView(switchHint);
+
+        Switch swAutoAdb = new Switch(this);
+        swAutoAdb.setChecked(AdbGuard.isAutoDisableEnabled(this));
+        swAutoAdb.setOnCheckedChangeListener((btn, checked) -> {
+            AdbGuard.setAutoDisableEnabled(this, checked);
+            log(checked ? "已开启：进入银行模式自动关闭 ADB 与开发者选项"
+                    : "已关闭：进入银行模式不再自动修改调试开关");
+        });
+        LinearLayout.LayoutParams autoAdbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        autoAdbLp.topMargin = dp(10);
+        dualCard.addView(ui.switchRow(
+                "ADB", AMBER,
+                "进入银行模式自动关闭 ADB 与开发者选项",
+                "重启进银行态前真实关闭 USB 调试、无线调试与开发者选项，切回工作模式开机自动恢复",
+                swAutoAdb), autoAdbLp);
         pad.addView(dualCard, cardLp());
 
         // ------------------------------------------------ shizuku + auto-bank card
@@ -523,16 +564,20 @@ public class MainActivity extends Activity {
             toast("银行模式标志写入失败，已中止重启");
             return;
         }
+        if (AdbGuard.isAutoDisableEnabled(this)) {
+            boolean adbOff = AdbGuard.disableForBankMode(this, this::su);
+            log(adbOff ? "已真实关闭 ADB 与开发者选项（回工作模式将自动恢复）"
+                    : "!! 自动关闭 ADB 失败（请授 WRITE_SECURE_SETTINGS 或 su）");
+        }
         log("银行模式标志已落盘，正在通过可用通道重启…");
         rebootViaBestChannel(null);
     }
 
     /**
-     * 统一重启通道（三处重启入口共用）：su → Shizuku → 诚实提示手动长按电源键。
-     * cmd 触发文件仅作兼容附写，不向用户承诺其会触发自动重启。
+     * 统一重启通道（三处重启入口共用）：su → DualInit cmd 触发轮询（银行态免 Root/免 ADB）→ Shizuku → 手动提示。
      */
     private void rebootViaBestChannel(Runnable onFallbackManual) {
-        writeTriggerFile("reboot");
+        File cmdFile = writeTriggerFile("reboot");
         String id = su("id");
         if (id != null && id.contains("uid=0")) {
             log("su 可用，通过 su 下发重启");
@@ -540,8 +585,27 @@ public class MainActivity extends Activity {
             toast("已通过 su 下发重启");
             return;
         }
+        // DualInit 银行态无 Root 且无 ADB：依赖 dm-late 每 3s 轮询消费 cmd 文件触发内核重启
+        if (cmdFile != null && AdbGuard.readDualState() != null) {
+            log("已写入 DualInit 重启触发文件，等待 dm-late（约 3 秒）自动重启…");
+            toast("正在通过 DualInit 通道重启…");
+            long deadline = android.os.SystemClock.elapsedRealtime() + 5000L;
+            while (android.os.SystemClock.elapsedRealtime() < deadline) {
+                if (!cmdFile.exists()) {
+                    log("DualInit 已消费重启指令，正在重启");
+                    return;
+                }
+                try {
+                    Thread.sleep(400);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            log("DualInit 5 秒内未消费 cmd，尝试 Shizuku 或手动重启");
+        }
         Context app = getApplicationContext();
-        if (ShizukuHelper.isServiceUp(app, 4000)) {
+        if (ShizukuHelper.isServiceUp(app, 2500)) {
             ShizukuHelper.setPermissionPrompt(() -> toast("请在 Shizuku 授权弹窗点「允许」"));
             if (!ShizukuHelper.isAuthorized()) {
                 log("Shizuku 服务在，未授权本应用——发起 requestPermission");
@@ -672,18 +736,25 @@ public class MainActivity extends Activity {
 
         TextView go = ui.chip("REBOOT // 立即重启", ACCENT, ui.textOnAccent, ACCENT);
         go.setOnClickListener(x -> {
-            msg.setText("正在尝试通过 su / Shizuku 重启…");
+            msg.setText("正在准备并触发重启…");
             go.setText("重启中…");
             go.setEnabled(false);
             go.setAlpha(0.5f);
-            new Thread(() -> rebootViaBestChannel(() -> runOnUiThread(() -> {
-                if (postWriteDialog == dialog && dialog.isShowing()) {
-                    msg.setText("无可用自动重启通道——请长按电源键手动重启");
-                    go.setText("重试重启");
-                    go.setEnabled(true);
-                    go.setAlpha(1f);
+            new Thread(() -> {
+                if ("bank".equals(value) && AdbGuard.isAutoDisableEnabled(this)) {
+                    boolean adbOff = AdbGuard.disableForBankMode(this, this::su);
+                    log(adbOff ? "已真实关闭 ADB 与开发者选项（回工作模式将自动恢复）"
+                            : "!! 自动关闭 ADB 失败（请授 WRITE_SECURE_SETTINGS 或 su）");
                 }
-            }))).start();
+                rebootViaBestChannel(() -> runOnUiThread(() -> {
+                    if (postWriteDialog == dialog && dialog.isShowing()) {
+                        msg.setText("标志已落盘，无自动重启通道——请长按电源键手动重启");
+                        go.setText("重试重启");
+                        go.setEnabled(true);
+                        go.setAlpha(1f);
+                    }
+                }));
+            }).start();
         });
         LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -699,31 +770,82 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- status
 
+    private void onToggleAdbClicked() {
+        adbActionBtn.setEnabled(false);
+        new Thread(() -> {
+            AdbGuard.State cur = AdbGuard.readState(this);
+            boolean ok;
+            String toastMsg;
+            if (cur.anyEnabled()) {
+                ok = AdbGuard.disableForBankMode(this, this::su);
+                toastMsg = ok ? "已真实关闭 USB/无线调试与开发者选项"
+                        : "缺少 WRITE_SECURE_SETTINGS 或 su，正在跳转开发者选项";
+            } else {
+                ok = AdbGuard.restoreManually(this, this::su);
+                toastMsg = ok ? "已恢复 ADB 与开发者选项"
+                        : "缺少 WRITE_SECURE_SETTINGS 或 su，请手动开启";
+            }
+            log(toastMsg);
+            boolean openSettings = !ok && cur.anyEnabled();
+            runOnUiThread(() -> {
+                adbActionBtn.setEnabled(true);
+                toast(toastMsg);
+                if (openSettings) {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            refreshStatus();
+        }, "BankMode-adb-toggle").start();
+    }
+
     private void refreshStatus() {
         String id = su("id");
         boolean hasRoot = id != null && id.contains("uid=0");
-        boolean suPresent = new File("/system/bin/su").exists() || new File("/sbin/su").exists();
+        boolean suPresent = AdbGuard.hasSuBinary();
+        String dualState = AdbGuard.readDualState();
+        boolean isBankDual = "bank".equals(dualState);
+
+        // 切回工作模式后若存在进银行态前保存的 ADB 快照，自动恢复
+        if ((hasRoot || suPresent) && !isBankDual && AdbGuard.hasSnapshot(this)) {
+            if (AdbGuard.restoreForWorkMode(this, this::su)) {
+                log("已切回工作模式，自动恢复工作态 ADB 与开发者选项");
+            }
+        }
+
+        final AdbGuard.State adbState = AdbGuard.readState(this);
+        final boolean hasSecPerm = AdbGuard.hasWriteSecureSettings(this);
 
         String mode, hint;
         int dotColor, hintColor;
         if (hasRoot) {
             mode = "工作模式（Root + 模块）";
-            hint = "点下方「→ 银行模式」并重启即可进入纯净银行态";
+            hint = "点下方「→ 银行模式」并重启即可进入无 Root、无 ADB 的纯净银行态";
             dotColor = GREEN; hintColor = MUTED;
+        } else if (isBankDual) {
+            mode = "银行模式（DualInit 纯净原厂态）";
+            hint = adbState.anyEnabled()
+                    ? "警告：当前系统调试开关仍开启，请点下方「关闭 ADB」后再打开银行 App"
+                    : "零 Root · 零 SELinux 补丁 · 零 ADB · 切回工作态直接点「→ 工作模式」再重启";
+            dotColor = adbState.anyEnabled() ? AMBER : BLUE;
+            hintColor = adbState.anyEnabled() ? AMBER : MUTED;
         } else if (suPresent) {
             mode = "工作模式（未授权 su）";
-            hint = "写标志无需 Root；如需一键自动重启，可在 Magisk 超级用户中允许 BankMode 或使用 Shizuku";
+            hint = "写标志无需 Root；如需自动重启，可在 Root 管理器授权 BankMode";
             dotColor = AMBER; hintColor = AMBER;
         } else {
-            mode = "银行模式（纯净原厂态）";
-            hint = "零 Root · 零 SELinux 补丁 · 切回工作态直接点上方「→ 工作模式」再重启";
-            dotColor = BLUE; hintColor = MUTED;
+            mode = "标准态 / 未检测到 DualInit";
+            hint = "当前启动镜像未检测到 DualInit（或 Root 管理器未授权本应用）；下方调试开关可免 Root 直接使用";
+            dotColor = AMBER; hintColor = AMBER;
         }
 
         String slot = hasRoot ? su("getprop ro.boot.slot_suffix") : null;
         String slotTrim = slot == null ? "" : slot.trim();
         String flag = flagValue();
-        String summaryText = "通道: " + (hasRoot ? "su 已授权" : suPresent ? "su 未授权" : "无 Root（纯净态）")
+        String summaryText = "通道: " + (hasRoot ? "su 已授权" : isBankDual ? "DualInit 银行态" : suPresent ? "su 未授权" : "无 Root")
+                + " · 权限: " + (hasSecPerm ? "SECURE_SETTINGS" : "未授 SECURE_SETTINGS")
                 + (slotTrim.isEmpty() ? "" : " · 槽位 " + slotTrim)
                 + " · 下次启动标志: " + (flag == null ? "bank(默认)" : flag);
         int summaryColor = hasRoot ? GREEN : MUTED;
@@ -735,6 +857,13 @@ public class MainActivity extends Activity {
             statusHint.setTextColor(hintColor);
             summaryLine.setText(summaryText);
             summaryLine.setTextColor(summaryColor);
+            boolean anyAdb = adbState.anyEnabled();
+            adbStatusVal.setText(adbState.summary());
+            adbStatusVal.setTextColor(anyAdb ? AMBER : GREEN);
+            adbActionBtn.setText(anyAdb ? "关闭 ADB" : "恢复 ADB");
+            adbActionBtn.setTextColor(anyAdb ? ACCENT : GREEN);
+            adbActionBtn.setBackground(ui.chamfer(anyAdb ? ui.accentSoft : ui.greenSoft,
+                    anyAdb ? ACCENT : GREEN, ui.p.cutDp));
             boolean nextIsRoot = "root".equals(flag);
             String nextMode = nextIsRoot ? "工作模式" : "银行模式";
             String curMode = (hasRoot || suPresent) ? "工作模式" : "银行模式";
@@ -752,7 +881,9 @@ public class MainActivity extends Activity {
 
         String statusLine = hasRoot
                 ? "就绪：当前为工作模式，点上方按钮即可随时切换。"
-                : "就绪：当前为银行模式，点「→ 工作模式」并重启即可免电脑切回。";
+                : isBankDual
+                        ? "就绪：当前为 DualInit 银行模式，点「→ 工作模式」并重启即可免电脑切回。"
+                        : "就绪：当前未检出 DualInit 银行标记（或未授权 su），可使用顶部真实调试开关。";
         if (!statusLine.equals(lastStatusLog)) {
             lastStatusLog = statusLine;
             log(statusLine);
@@ -796,7 +927,9 @@ public class MainActivity extends Activity {
         synchronized (FLAG_IO_LOCK) {
             if (flagFileExt != null) {
                 try {
-                    File tmp = new File(flagFileExt.getParentFile(), ".mode.tmp");
+                    File parent = flagFileExt.getParentFile();
+                    if (parent != null && !parent.exists()) parent.mkdirs();
+                    File tmp = new File(parent, ".mode.tmp");
                     try (FileWriter w = new FileWriter(tmp)) {
                         w.write(value);
                         w.flush();
@@ -810,7 +943,9 @@ public class MainActivity extends Activity {
                 }
             }
             try {
-                File tmp = new File(flagFile.getParentFile(), ".mode.tmp");
+                File parent = flagFile.getParentFile();
+                if (parent != null && !parent.exists()) parent.mkdirs();
+                File tmp = new File(parent, ".mode.tmp");
                 try (FileWriter w = new FileWriter(tmp)) {
                     w.write(value);
                     w.flush();
@@ -837,22 +972,23 @@ public class MainActivity extends Activity {
         return anyOk;
     }
 
-    private boolean writeTriggerFile(String content) {
+    private File writeTriggerFile(String content) {
         synchronized (FLAG_IO_LOCK) {
             try {
                 File ext = getExternalFilesDir(null);
                 if (ext == null) {
-                    return false;
+                    return null;
                 }
+                if (!ext.exists()) ext.mkdirs();
                 File f = new File(ext, "cmd");
-                File tmp = new File(f.getParentFile(), ".cmd.tmp");
+                File tmp = new File(ext, ".cmd.tmp");
                 try (FileWriter w = new FileWriter(tmp)) {
                     w.write(content);
                     w.flush();
                 }
-                return tmp.renameTo(f);
+                return tmp.renameTo(f) ? f : null;
             } catch (IOException e) {
-                return false;
+                return null;
             }
         }
     }
