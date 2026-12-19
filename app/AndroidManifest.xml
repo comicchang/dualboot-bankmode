@@ -2,6 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.ooxxcc.bankmode">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <!-- 允许免 Root 在银行模式与工作模式间真实关闭/恢复系统 ADB 与开发者选项 -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Android 11+ package visibility: we must see the Shizuku manager to
          resolve its provider (binder sendBinder) and launcher intent. -->
     <queries>
@@ -28,5 +31,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <receiver android:name=".BootRestoreReceiver"
+            android:directBootAware="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>
