@@ -8,7 +8,7 @@
 
 [简体中文](README.md) | **English**
 
-[![License: GPL-3.0 + MITNC-1.1](https://img.shields.io/badge/License-GPL--3.0%20%2F%20MITNC--1.1-red.svg)](NOTICE)
+[![License: MITNC-1.1 + GPL-3.0 (Magisk patch)](https://img.shields.io/badge/License-MITNC--1.1%20%2F%20GPL--3.0%20patch-red.svg)](NOTICE)
 [![Magisk Base: v31.1](https://img.shields.io/badge/Magisk-v31.1-purple.svg)](boot-switcher/patches/dual-init-magisk-fork.patch)
 [![Android 17 / HyperOS](https://img.shields.io/badge/Android-17%20%2F%20HyperOS-green.svg)](docs/DESIGN.md)
 [![Offline CI](https://img.shields.io/badge/CI-Offline%20Hygiene-brightgreen.svg)](.github/workflows/ci.yml)
@@ -66,4 +66,4 @@ ALLOW_NEW_KEYSTORE=1 make build-app
 
 ## License & Disclaimer
 
-`boot-switcher/` is licensed under [GPL-3.0](LICENSE); `app/` is licensed under [MITNC-1.1](app/LICENSE) (`LicenseRef-MITNC-1.1`). See [NOTICE](NOTICE) for third-party attributions. No OEM firmware images, proprietary binaries, or signing keys are distributed here.
+All original components in this repository (`app/`, `boot-switcher/ksu-dual/`, `boot-switcher/tools/`, `boot-switcher/repack.sh`, `boot-switcher/diag/`, and docs) are licensed under [MITNC-1.1](LICENSE) (`LicenseRef-MITNC-1.1`). Only `boot-switcher/patches/` (`dual-init-magisk-fork.patch`, derived from Magisk v31.1) is separately licensed under [GPL-3.0](boot-switcher/patches/LICENSE). See [NOTICE](NOTICE) for full details. No OEM firmware images, proprietary binaries, or signing keys are distributed here.
