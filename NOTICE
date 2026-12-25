@@ -6,6 +6,6 @@ Component Licensing:
   Licensed under the GNU General Public License v3.0 (GPL-3.0); see LICENSE and boot-switcher/LICENSE.
   References AOSP boot image utilities (`mkbootimg` / `unpack_bootimg`), which are licensed under Apache-2.0.
 - app/ (BankMode Android companion switcher app):
-  Licensed under the Apache License, Version 2.0 (Apache-2.0); see app/LICENSE.
+  Licensed under the MIT + No Capture License (MITNC-1.1 / LicenseRef-MITNC-1.1); see app/LICENSE.
 
 This repository does NOT distribute OEM stock firmware images, proprietary binaries, signing keystores, or user data.

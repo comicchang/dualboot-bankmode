@@ -8,7 +8,7 @@
 
 **简体中文** | [English](README.en.md)
 
-[![License: GPL-3.0 + Apache-2.0](https://img.shields.io/badge/License-GPL--3.0%20%2F%20Apache--2.0-blue.svg)](NOTICE)
+[![License: GPL-3.0 + MITNC-1.1](https://img.shields.io/badge/License-GPL--3.0%20%2F%20MITNC--1.1-red.svg)](NOTICE)
 [![Magisk Base: v31.1](https://img.shields.io/badge/Magisk-v31.1-purple.svg)](boot-switcher/patches/dual-init-magisk-fork.patch)
 [![Android 17 / HyperOS](https://img.shields.io/badge/Android-17%20%2F%20HyperOS-green.svg)](docs/DESIGN.md)
 [![Offline CI](https://img.shields.io/badge/CI-Offline%20Hygiene-brightgreen.svg)](.github/workflows/ci.yml)
@@ -102,5 +102,5 @@ ALLOW_NEW_KEYSTORE=1 make build-app
 
 ## 开源协议与免责声明
 
-- 顶层与 `boot-switcher/` 采用 [GPL-3.0](LICENSE)（基于 Magisk v31.1 分支补丁）；`app/` 采用 [Apache-2.0](app/LICENSE)；详见 [NOTICE](NOTICE)。
+- 顶层与 `boot-switcher/` 采用 [GPL-3.0](LICENSE)（基于 Magisk v31.1 分支补丁）；`app/` 采用 [MITNC-1.1](app/LICENSE)（`LicenseRef-MITNC-1.1`）；详见 [NOTICE](NOTICE)。
 - 本项目不分发任何厂商原厂固件镜像、专有二进制或签名密钥。底层分区刷写存在风险，请务必在自有合法设备上先完成原厂镜像备份并核对槽位。

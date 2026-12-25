@@ -8,7 +8,7 @@
 
 [简体中文](README.md) | **English**
 
-[![License: GPL-3.0 + Apache-2.0](https://img.shields.io/badge/License-GPL--3.0%20%2F%20Apache--2.0-blue.svg)](NOTICE)
+[![License: GPL-3.0 + MITNC-1.1](https://img.shields.io/badge/License-GPL--3.0%20%2F%20MITNC--1.1-red.svg)](NOTICE)
 [![Magisk Base: v31.1](https://img.shields.io/badge/Magisk-v31.1-purple.svg)](boot-switcher/patches/dual-init-magisk-fork.patch)
 [![Android 17 / HyperOS](https://img.shields.io/badge/Android-17%20%2F%20HyperOS-green.svg)](docs/DESIGN.md)
 [![Offline CI](https://img.shields.io/badge/CI-Offline%20Hygiene-brightgreen.svg)](.github/workflows/ci.yml)
@@ -66,4 +66,4 @@ ALLOW_NEW_KEYSTORE=1 make build-app
 
 ## License & Disclaimer
 
-`boot-switcher/` is licensed under [GPL-3.0](LICENSE); `app/` is licensed under [Apache-2.0](app/LICENSE). See [NOTICE](NOTICE) for third-party attributions. No OEM firmware images, proprietary binaries, or signing keys are distributed here.
+`boot-switcher/` is licensed under [GPL-3.0](LICENSE); `app/` is licensed under [MITNC-1.1](app/LICENSE) (`LicenseRef-MITNC-1.1`). See [NOTICE](NOTICE) for third-party attributions. No OEM firmware images, proprietary binaries, or signing keys are distributed here.
