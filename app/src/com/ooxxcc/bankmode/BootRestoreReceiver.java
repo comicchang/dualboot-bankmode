@@ -6,9 +6,9 @@ import android.content.Intent;
 
 /**
  * 开机自同步接收器（directBootAware）：
- * - 进入 DualInit 银行模式（/dev/.dualstate == "bank"）时：若调试开关仍开启，立即免 Root 真实关闭，
- *   确保即便用户手动按电源键重启进银行态也没有 ADB 残留；
- * - 切回工作模式后：若存在进银行模式前保存的 adb_restore 快照，自动恢复原调试开关。
+ * - 仅在确认为银行模式（DualInit 银行态或 KSU-Dual 已预期的一次性银行态）时，若调试开关仍开启则免 Root 关闭；
+ * - 切回工作模式后：若存在进银行模式前保存的 adb_restore 快照，自动恢复原调试开关；
+ * - 处于 UNEXPECTED_UNROOTED（工作模式加载失败或普通无 Root 机）时，不误判为银行模式、不误关 ADB。
  */
 public final class BootRestoreReceiver extends BroadcastReceiver {
 
@@ -25,13 +25,20 @@ public final class BootRestoreReceiver extends BroadcastReceiver {
         new Thread(() -> {
             try {
                 String dualState = AdbGuard.readDualState();
-                if ("bank".equals(dualState)) {
+                boolean hasRoot = AdbGuard.hasSuRoot();
+                boolean suPresent = AdbGuard.hasSuBinary();
+                BootModeTracker.Mode mode = BootModeTracker.resolve(app, hasRoot, suPresent, dualState);
+
+                if (mode == BootModeTracker.Mode.BANK_LEGACY_DUAL
+                        || mode == BootModeTracker.Mode.BANK_KSU_ONCE) {
                     if (AdbGuard.isAutoDisableEnabled(app) && AdbGuard.readState(app).anyEnabled()) {
                         AdbGuard.disableForBankMode(app, null);
                     }
                     return;
                 }
-                if (AdbGuard.hasSnapshot(app) && (AdbGuard.hasSuBinary() || AdbGuard.hasSuRoot())) {
+                boolean legacyWork = BootModeTracker.isLegacyDualState(dualState)
+                        && mode == BootModeTracker.Mode.WORK_SU_UNAUTH;
+                if ((mode == BootModeTracker.Mode.WORK_ROOT || legacyWork) && AdbGuard.hasSnapshot(app)) {
                     AdbGuard.restoreForWorkMode(app, AdbGuard::execSu);
                 }
             } catch (Throwable ignored) {

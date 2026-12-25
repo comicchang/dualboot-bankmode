@@ -73,4 +73,4 @@ fi
   --ks-pass pass:android --key-pass pass:android \
   --out "$OUT/BankMode.apk" "$OUT/aligned.apk"
 
-"$BT/apksigner" verify "$OUT/BankMode.apk" && echo "OK: $OUT/BankMode.apk"
+"$BT/apksigner" verify "$OUT/BankMode.apk" && rm -f "$OUT/base.apk" "$OUT/aligned.apk" "$OUT/res.zip" "$OUT"/*.idsig && echo "OK: $OUT/BankMode.apk"

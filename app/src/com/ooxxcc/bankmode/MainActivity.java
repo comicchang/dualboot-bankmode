@@ -54,6 +54,9 @@ public class MainActivity extends Activity {
 
     private static final Object FLAG_IO_LOCK = new Object();
 
+    /** KSU-Dual 单槽一次性银行模式触发路径（位于未加密 /metadata 分区，开机后由阶段 2 立即消费删除）。 */
+    private static final String KSU_BANK_ONCE_FLAG = "/metadata/ksudual_bank_once";
+
     /** Boot-time mode flag in device-protected storage; "root" or "bank", missing = bank. */
     private File flagFile;
 
@@ -199,9 +202,9 @@ public class MainActivity extends Activity {
         LinearLayout guideCard = card();
         guideCard.addView(eyebrow("三步上手", ACCENT));
         TextView guideBody = text(
-                "1. 手机先刷入 DualInit 双态 init_boot 镜像。\n"
-                + "2. 在下方点「→ 银行模式」或「→ 工作模式」写入下次启动标记。\n"
-                + "3. 点「立即重启」或长按电源键重启，开机自动进入目标模式。",
+                "1. 手机刷入单槽 ksu_dual_init 镜像（默认开机进工作模式）。\n"
+                + "2. 工作模式点「→ 银行模式」并重启，开机自动跳过 kernelsu.ko 进入零 Root/零 ADB 纯净态。\n"
+                + "3. 银行操作完毕直接长按电源键重启手机，自动回到工作模式并恢复 ADB（全程免电脑）。",
                 12, MUTED, false);
         guideBody.setLineSpacing(dp(3), 1f);
         guideCard.addView(guideBody);
@@ -566,8 +569,12 @@ public class MainActivity extends Activity {
         }
         if (AdbGuard.isAutoDisableEnabled(this)) {
             boolean adbOff = AdbGuard.disableForBankMode(this, this::su);
-            log(adbOff ? "已真实关闭 ADB 与开发者选项（回工作模式将自动恢复）"
-                    : "!! 自动关闭 ADB 失败（请授 WRITE_SECURE_SETTINGS 或 su）");
+            if (!adbOff && AdbGuard.readState(this).anyEnabled()) {
+                log("!! 自动关闭 ADB 失败且调试开关仍开启，已中止重启（请授 WRITE_SECURE_SETTINGS 或 su）");
+                toast("自动关闭 ADB 失败，已中止重启，避免带 ADB 进入银行态");
+                return;
+            }
+            log("已真实关闭 ADB 与开发者选项（回工作模式将自动恢复）");
         }
         log("银行模式标志已落盘，正在通过可用通道重启…");
         rebootViaBestChannel(null);
@@ -580,6 +587,18 @@ public class MainActivity extends Activity {
         File cmdFile = writeTriggerFile("reboot");
         String id = su("id");
         if (id != null && id.contains("uid=0")) {
+            // 若已排队一次性银行模式且开启自动关 ADB，顶部「立即重启」入口同样必须强制通过 ADB 关断闸门
+            String queued = su("[ -f " + KSU_BANK_ONCE_FLAG + " ] && echo 1 || echo 0");
+            if (queued != null && queued.trim().equals("1") && AdbGuard.isAutoDisableEnabled(this)) {
+                boolean adbOff = AdbGuard.disableForBankMode(this, this::su);
+                if (!adbOff && AdbGuard.readState(this).anyEnabled()) {
+                    log("!! 已排队银行模式但自动关闭 ADB 失败，已中止重启");
+                    toast("自动关闭 ADB 失败，已中止重启，避免带 ADB 进入银行态");
+                    if (onFallbackManual != null) onFallbackManual.run();
+                    return;
+                }
+                log("重启前已真实关闭 ADB 与开发者选项（回工作模式将自动恢复）");
+            }
             log("su 可用，通过 su 下发重启");
             su("reboot");
             toast("已通过 su 下发重启");
@@ -743,8 +762,19 @@ public class MainActivity extends Activity {
             new Thread(() -> {
                 if ("bank".equals(value) && AdbGuard.isAutoDisableEnabled(this)) {
                     boolean adbOff = AdbGuard.disableForBankMode(this, this::su);
-                    log(adbOff ? "已真实关闭 ADB 与开发者选项（回工作模式将自动恢复）"
-                            : "!! 自动关闭 ADB 失败（请授 WRITE_SECURE_SETTINGS 或 su）");
+                    if (!adbOff && AdbGuard.readState(this).anyEnabled()) {
+                        log("!! 自动关闭 ADB 失败且调试开关仍开启，已中止自动重启");
+                        runOnUiThread(() -> {
+                            if (postWriteDialog == dialog && dialog.isShowing()) {
+                                msg.setText("自动关闭 ADB 失败（请授 WRITE_SECURE_SETTINGS 或 su），已中止重启，避免带 ADB 进入银行态");
+                                go.setText("重试重启");
+                                go.setEnabled(true);
+                                go.setAlpha(1f);
+                            }
+                        });
+                        return;
+                    }
+                    log("已真实关闭 ADB 与开发者选项（回工作模式将自动恢复）");
                 }
                 rebootViaBestChannel(() -> runOnUiThread(() -> {
                     if (postWriteDialog == dialog && dialog.isShowing()) {
@@ -806,10 +836,25 @@ public class MainActivity extends Activity {
         boolean hasRoot = id != null && id.contains("uid=0");
         boolean suPresent = AdbGuard.hasSuBinary();
         String dualState = AdbGuard.readDualState();
-        boolean isBankDual = "bank".equals(dualState);
+        boolean isLegacyDual = BootModeTracker.isLegacyDualState(dualState);
+        BootModeTracker.Mode resolvedMode = BootModeTracker.resolve(this, hasRoot, suPresent, dualState);
+        boolean isBankLegacy = resolvedMode == BootModeTracker.Mode.BANK_LEGACY_DUAL;
+        boolean isBankKsuOnce = resolvedMode == BootModeTracker.Mode.BANK_KSU_ONCE;
 
-        // 切回工作模式后若存在进银行态前保存的 ADB 快照，自动恢复
-        if ((hasRoot || suPresent) && !isBankDual && AdbGuard.hasSnapshot(this)) {
+        boolean ksuBankQueued = false;
+        String lastBootErr = null;
+        if (hasRoot) {
+            String q = su("[ -f " + KSU_BANK_ONCE_FLAG + " ] && echo 1 || echo 0");
+            ksuBankQueued = q != null && q.trim().equals("1");
+            String errOut = su("[ -f /metadata/ksudual_last_error ] && cat /metadata/ksudual_last_error || true");
+            if (errOut != null && !errOut.trim().isEmpty()) {
+                lastBootErr = errOut.trim();
+            }
+        }
+
+        // 仅在确认为工作模式（WORK_ROOT）或旧 DualInit 工作态后恢复进银行态前保存的 ADB 快照
+        boolean legacyWork = isLegacyDual && resolvedMode == BootModeTracker.Mode.WORK_SU_UNAUTH;
+        if ((resolvedMode == BootModeTracker.Mode.WORK_ROOT || legacyWork) && AdbGuard.hasSnapshot(this)) {
             if (AdbGuard.restoreForWorkMode(this, this::su)) {
                 log("已切回工作模式，自动恢复工作态 ADB 与开发者选项");
             }
@@ -820,35 +865,55 @@ public class MainActivity extends Activity {
 
         String mode, hint;
         int dotColor, hintColor;
-        if (hasRoot) {
-            mode = "工作模式（Root + 模块）";
-            hint = "点下方「→ 银行模式」并重启即可进入无 Root、无 ADB 的纯净银行态";
-            dotColor = GREEN; hintColor = MUTED;
-        } else if (isBankDual) {
+        if (resolvedMode == BootModeTracker.Mode.WORK_ROOT) {
+            mode = "工作模式（KernelSU-Next）";
+            if (lastBootErr != null) {
+                hint = "上次启动记录异常：" + lastBootErr;
+                dotColor = AMBER; hintColor = AMBER;
+            } else {
+                hint = ksuBankQueued
+                        ? "已排队一次性银行模式：重启后跳过 kernelsu.ko 进入无 Root 纯净态，用完再重启恢复工作模式"
+                        : "点下方「→ 银行模式」并重启即可一次性进入无 Root、无 ADB 的银行态";
+                dotColor = GREEN; hintColor = ksuBankQueued ? AMBER : MUTED;
+            }
+        } else if (isBankLegacy) {
             mode = "银行模式（DualInit 纯净原厂态）";
             hint = adbState.anyEnabled()
                     ? "警告：当前系统调试开关仍开启，请点下方「关闭 ADB」后再打开银行 App"
-                    : "零 Root · 零 SELinux 补丁 · 零 ADB · 切回工作态直接点「→ 工作模式」再重启";
+                    : "无 Root · 原厂策略 · 无 ADB · 切回工作态直接点「→ 工作模式」再重启";
             dotColor = adbState.anyEnabled() ? AMBER : BLUE;
             hintColor = adbState.anyEnabled() ? AMBER : MUTED;
-        } else if (suPresent) {
+        } else if (isBankKsuOnce) {
+            mode = "银行模式（KSU-Dual 一次性无 Root 态）";
+            hint = adbState.anyEnabled()
+                    ? "警告：当前调试开关仍开启，请点下方「关闭 ADB」后再打开银行 App；用完直接重启手机即恢复工作模式"
+                    : "本次由本应用触发进入一次性无 Root 态；用完银行 App 直接长按电源键重启手机即恢复工作模式";
+            dotColor = adbState.anyEnabled() ? AMBER : BLUE;
+            hintColor = adbState.anyEnabled() ? AMBER : MUTED;
+        } else if (resolvedMode == BootModeTracker.Mode.WORK_SU_UNAUTH) {
             mode = "工作模式（未授权 su）";
-            hint = "写标志无需 Root；如需自动重启，可在 Root 管理器授权 BankMode";
+            hint = "请在 KernelSU Next 管理器授权 BankMode Root 权限，以便写入 /metadata 一次性标志与自动重启";
             dotColor = AMBER; hintColor = AMBER;
         } else {
-            mode = "标准态 / 未检测到 DualInit";
-            hint = "当前启动镜像未检测到 DualInit（或 Root 管理器未授权本应用）；下方调试开关可免 Root 直接使用";
-            dotColor = AMBER; hintColor = AMBER;
+            mode = "未检测到 Root（非预期无 Root 态）";
+            hint = "本次启动并非由本应用发起的一次性银行态：可能是未刷入 KSU-Dual、工作态加载 kernelsu.ko 失败，或 Root 管理器未授权本应用；请排查 dmesg | grep ksudual";
+            dotColor = RED; hintColor = RED;
         }
 
         String slot = hasRoot ? su("getprop ro.boot.slot_suffix") : null;
         String slotTrim = slot == null ? "" : slot.trim();
         String flag = flagValue();
-        String summaryText = "通道: " + (hasRoot ? "su 已授权" : isBankDual ? "DualInit 银行态" : suPresent ? "su 未授权" : "无 Root")
+        final boolean ksuBankQueuedFinal = ksuBankQueued;
+        final boolean isUnexpectedUnrooted = resolvedMode == BootModeTracker.Mode.UNEXPECTED_UNROOTED;
+        String nextSummary = hasRoot
+                ? (isLegacyDual ? (flag == null ? "bank(默认)" : flag) : (ksuBankQueued ? "bank(一次性)" : "work(默认)"))
+                : (isBankLegacy ? (flag == null ? "bank(默认)" : flag)
+                        : (isBankKsuOnce ? "work(重启自动恢复)" : "未知（需排查）"));
+        String summaryText = "状态: " + resolvedMode.name()
                 + " · 权限: " + (hasSecPerm ? "SECURE_SETTINGS" : "未授 SECURE_SETTINGS")
                 + (slotTrim.isEmpty() ? "" : " · 槽位 " + slotTrim)
-                + " · 下次启动标志: " + (flag == null ? "bank(默认)" : flag);
-        int summaryColor = hasRoot ? GREEN : MUTED;
+                + " · 下次启动: " + nextSummary;
+        int summaryColor = hasRoot ? GREEN : (isUnexpectedUnrooted ? RED : MUTED);
 
         runOnUiThread(() -> {
             modeTitle.setText(mode);
@@ -864,26 +929,36 @@ public class MainActivity extends Activity {
             adbActionBtn.setTextColor(anyAdb ? ACCENT : GREEN);
             adbActionBtn.setBackground(ui.chamfer(anyAdb ? ui.accentSoft : ui.greenSoft,
                     anyAdb ? ACCENT : GREEN, ui.p.cutDp));
-            boolean nextIsRoot = "root".equals(flag);
-            String nextMode = nextIsRoot ? "工作模式" : "银行模式";
-            String curMode = (hasRoot || suPresent) ? "工作模式" : "银行模式";
-            boolean pending = !nextMode.equals(curMode);
+            boolean nextIsRoot = hasRoot
+                    ? (isLegacyDual ? "root".equals(flag) : !ksuBankQueuedFinal)
+                    : (isBankLegacy ? "root".equals(flag) : isBankKsuOnce);
+            String nextMode = isUnexpectedUnrooted
+                    ? "未知（未确认启动器状态）"
+                    : (nextIsRoot ? "工作模式" : (isLegacyDual ? "银行模式" : "银行模式（一次性）"));
+            boolean pending = !isUnexpectedUnrooted
+                    && ((hasRoot && !nextIsRoot) || ((isBankLegacy || isBankKsuOnce) && nextIsRoot));
             rowBootVal.setText(nextMode);
-            rowBootVal.setTextColor(nextIsRoot ? GREEN : BLUE);
+            rowBootVal.setTextColor(isUnexpectedUnrooted ? RED : (nextIsRoot ? GREEN : BLUE));
             bootChip.setVisibility(pending ? View.VISIBLE : View.GONE);
             queueBanner.setVisibility(pending ? View.VISIBLE : View.GONE);
             if (pending) {
-                queueBanner.setText("已排队切换：下次重启进入 " + nextMode);
+                queueBanner.setText(hasRoot
+                        ? "已排队一次性银行模式：下次重启跳过 kernelsu.ko，用完再重启恢复工作模式"
+                        : "下次重启自动回到工作模式：银行操作完毕直接长按电源键重启手机即可");
             }
-            applyFlagBtnEmphasis(flagRootBtn, nextIsRoot, ACCENT, 0xFF3B6FE0, ACCENT);
-            applyFlagBtnEmphasis(flagBankBtn, !nextIsRoot, AMBER, 0xFFF59E0B, AMBER);
+            applyFlagBtnEmphasis(flagRootBtn, (hasRoot && nextIsRoot) || isUnexpectedUnrooted, ACCENT, 0xFF3B6FE0, ACCENT);
+            applyFlagBtnEmphasis(flagBankBtn, isBankLegacy || isBankKsuOnce || isUnexpectedUnrooted || (hasRoot && !nextIsRoot),
+                    AMBER, 0xFFF59E0B, AMBER);
         });
 
-        String statusLine = hasRoot
-                ? "就绪：当前为工作模式，点上方按钮即可随时切换。"
-                : isBankDual
+        String statusLine = resolvedMode == BootModeTracker.Mode.WORK_ROOT
+                ? (ksuBankQueued ? "就绪：已写入 /metadata 一次性银行模式标志，重启即可生效。"
+                        : "就绪：当前为工作模式，点「→ 银行模式」并重启即可进入无 Root 银行态。")
+                : isBankLegacy
                         ? "就绪：当前为 DualInit 银行模式，点「→ 工作模式」并重启即可免电脑切回。"
-                        : "就绪：当前未检出 DualInit 银行标记（或未授权 su），可使用顶部真实调试开关。";
+                        : isBankKsuOnce
+                                ? "就绪：已确认为 KSU-Dual 一次性银行态，用完直接长按电源键重启手机即恢复工作模式。"
+                                : "警告：当前处于非预期无 Root 态（非本次发起的银行态），请检查镜像或 KernelSU 授权。";
         if (!statusLine.equals(lastStatusLog)) {
             lastStatusLog = statusLine;
             log(statusLine);
@@ -922,6 +997,82 @@ public class MainActivity extends Activity {
     }
 
     private boolean writeFlag(String value, boolean showDialog) {
+        String dualState = AdbGuard.readDualState();
+        boolean isLegacyDual = BootModeTracker.isLegacyDualState(dualState);
+        String id = su("id");
+        boolean hasRoot = id != null && id.contains("uid=0");
+
+        // 1. KSU-Dual 架构：严格以 /metadata/ksudual_bank_once 为唯一事实源，不混写旧 DualInit 标志
+        if (!isLegacyDual) {
+            if ("bank".equals(value)) {
+                if (!hasRoot) {
+                    log("!! 当前无 su 权限，无法写入 " + KSU_BANK_ONCE_FLAG + "（请在 KernelSU Next 管理器授权 BankMode）");
+                    toast("无 su 权限：请在 KernelSU Next 管理器授权 BankMode");
+                    new Thread(this::refreshStatus).start();
+                    return false;
+                }
+                String res = su("printf '1\\n' > " + KSU_BANK_ONCE_FLAG
+                        + " && chmod 600 " + KSU_BANK_ONCE_FLAG
+                        + " && sync && [ -f " + KSU_BANK_ONCE_FLAG + " ] && echo KSU_FLAG_OK");
+                boolean ksuMetaOk = res != null && res.contains("KSU_FLAG_OK");
+                if (!ksuMetaOk) {
+                    log("!! 写入 " + KSU_BANK_ONCE_FLAG + " 失败（su 写 /metadata 异常）");
+                    toast("写入 /metadata 一次性标志失败，已中止切换");
+                    new Thread(this::refreshStatus).start();
+                    return false;
+                }
+                // 排队瞬间即执行 ADB 关断闸门（覆盖用户后续直接长按电源键重启的路径）；失败则回滚标志
+                if (AdbGuard.isAutoDisableEnabled(this)) {
+                    boolean adbOff = AdbGuard.disableForBankMode(this, this::su);
+                    if (!adbOff && AdbGuard.readState(this).anyEnabled()) {
+                        su("rm -f " + KSU_BANK_ONCE_FLAG + " && sync");
+                        log("!! 自动关闭 ADB 失败，已回滚 /metadata 标志并中止切换");
+                        toast("自动关闭 ADB 失败，已回滚银行模式排队");
+                        new Thread(this::refreshStatus).start();
+                        return false;
+                    }
+                    log("已提前真实关闭 ADB 与开发者选项（回工作模式自动恢复）");
+                }
+                BootModeTracker.markBankBootPending(this);
+                log("已写入 /metadata 一次性银行模式标志 — 下次重启生效");
+                if (showDialog) {
+                    runOnUiThread(() -> showPostWriteDialog(value));
+                }
+                new Thread(this::refreshStatus).start();
+                return true;
+            }
+            if ("root".equals(value)) {
+                if (hasRoot) {
+                    String res = su("rm -f " + KSU_BANK_ONCE_FLAG
+                            + " && sync && [ ! -f " + KSU_BANK_ONCE_FLAG + " ] && echo KSU_CLEAR_OK");
+                    boolean cleared = res != null && res.contains("KSU_CLEAR_OK");
+                    if (!cleared) {
+                        log("!! 清除 " + KSU_BANK_ONCE_FLAG + " 失败，下次重启仍可能进入银行模式");
+                        toast("清除 /metadata 标志失败，请检查挂载状态");
+                        new Thread(this::refreshStatus).start();
+                        return false;
+                    }
+                    BootModeTracker.clearPending(this);
+                    log("已清除 /metadata 一次性银行标志，下次启动保持工作模式");
+                    new Thread(this::refreshStatus).start();
+                    return true;
+                }
+                // 无 Root 且非旧 DualInit：提示用户直接长按电源键重启即可（一次性标志已在开机时消费）
+                BootModeTracker.Mode m = BootModeTracker.resolve(this, false, AdbGuard.hasSuBinary(), dualState);
+                if (m == BootModeTracker.Mode.BANK_KSU_ONCE) {
+                    log("当前为一次性银行态（标志已消费），直接长按电源键重启手机即自动回到工作模式");
+                    toast("标志已在开机时消费：请直接长按电源键重启手机回到工作模式");
+                } else {
+                    log("!! 当前处于非预期无 Root 态且无 su 权限，无法写入切换标志");
+                    toast("当前为非预期无 Root 态，请排查启动镜像或 KernelSU 授权");
+                }
+                new Thread(this::refreshStatus).start();
+                return false;
+            }
+            return false;
+        }
+
+        // 2. 旧 DualInit 架构：仅写应用 DE + FUSE 标志，绝不污染 /metadata
         boolean extOk = false;
         boolean deOk = false;
         synchronized (FLAG_IO_LOCK) {
